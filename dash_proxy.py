@@ -607,6 +607,13 @@ def segment_proxy(sid, origin_id, subpath):
         query = '&'.join(part for part in query.split('&') if not part.startswith('_hls_'))
     if query:
         target_url += '?' + query
+    return _proxy_upstream_segment(
+        sid, session_info, target_url,
+        hls_kind=hls_kind, hls_init=hls_init, hls_t0=hls_t0, hls_timescale=hls_timescale,
+    )
+
+
+def _proxy_upstream_segment(sid, session_info, target_url, hls_kind=None, hls_init=False, hls_t0=None, hls_timescale=0):
     headers = {'User-Agent': session_info['user_agent'], 'Accept-Encoding': 'identity'}
     headers.update((name, request.headers[name]) for name in ('Range', 'If-Range') if name in request.headers)
     try:
@@ -663,7 +670,7 @@ def segment_proxy(sid, origin_id, subpath):
     return response
 
 
-def _parse_hls_tracks(content, manifest_url, proxy_base, origins, t0=None):
+def _parse_hls_tracks(content, manifest_url, proxy_base=None, origins=None, t0=None):
     """Translate a raw DASH MPD into HLS v7 fMP4 video/audio track descriptors.
 
     All tracks are rebased by one shared t0 so audio and video stay aligned. Pass a session's
@@ -673,19 +680,15 @@ def _parse_hls_tracks(content, manifest_url, proxy_base, origins, t0=None):
     namespace = root.tag[:root.tag.index('}') + 1] if root.tag.startswith('{') else ''
     is_dynamic = root.get('type') == 'dynamic'
 
-    def proxy_url(url):
-        resolved = urljoin(manifest_url, url)
-        parts = urlsplit(resolved)
-        origin = urlunsplit((parts.scheme, parts.netloc, '', '', ''))
-        if origin not in origins:
-            origins.append(origin)
-        origin_id = origins.index(origin)
-        path = parts.path.lstrip('/')
-        query = f'?{parts.query}' if parts.query else ''
-        return f'{proxy_base}{origin_id}/{path}{query}'
-
-    def add_param(u, params):
-        return u + ('&' if '?' in u else '?') + params
+    def validate_url(url):
+        parts = urlsplit(url)
+        if parts.scheme not in ('http', 'https') or not parts.netloc:
+            raise ValueError('Unsupported segment URL')
+        if origins is not None:
+            origin = urlunsplit((parts.scheme, parts.netloc, '', '', ''))
+            if origin not in origins:
+                origins.append(origin)
+        return url
 
     mpd_base = manifest_url
     base_el = root.find(namespace + 'BaseURL')
@@ -748,10 +751,13 @@ def _parse_hls_tracks(content, manifest_url, proxy_base, origins, t0=None):
 
         codecs = rep.get('codecs') or aset.get('codecs') or ''
         lang = (aset.get('lang') or '').lower()
+        init_url = validate_url(urljoin(rep_base, init_tpl))
+        media_url_template = validate_url(urljoin(rep_base, media_tpl))
         found.append((kind, timescale, timeline, {
-            'init': add_param(proxy_url(urljoin(rep_base, init_tpl)), f'_hls_kind={kind}&_hls_init=1'),
-            'media': lambda start, rep_base=rep_base, media_tpl=media_tpl:
-                proxy_url(urljoin(rep_base, media_tpl.replace('$Time$', str(start)))),
+            'init_url': init_url,
+            'media_url_template': media_url_template,
+            'timescale': timescale,
+            '_timeline': timeline,
             'bandwidth': int(bw) if bw.isdigit() else 0,
             'codecs': codecs,
             'width': rep.get('width'),
@@ -769,17 +775,20 @@ def _parse_hls_tracks(content, manifest_url, proxy_base, origins, t0=None):
 
     videos, audios = [], []
     for kind, timescale, timeline, track in found:
-        media = track.pop('media')
-        segments = []
-        for start, duration in timeline:
-            url = media(start)
-            if t0:
-                url = add_param(url, f'_hls_kind={kind}&_hls_t0={t0!r}&_hls_ts={timescale}')
-            segments.append((duration / timescale, url, start))
-        track['segments'] = segments
         (videos if kind == 'video' else audios).append(track)
     videos.sort(key=lambda v: v['bandwidth'], reverse=True)
-    return {'video': [videos[0]], 'audio': audios}, is_dynamic, t0
+    result = {'video': [videos[0]], 'audio': audios}
+    for kind, items in result.items():
+        for track_idx, track in enumerate(items):
+            ts = track['timescale']
+            timeline = track.pop('_timeline')
+            # Relative to /hls/<sid>/<kind>/<track_idx>.m3u8 to keep playlists compact.
+            track['init'] = f'{track_idx}/init.mp4'
+            track['segments'] = [
+                (duration / ts, f'{track_idx}/{start}.m4s', start)
+                for start, duration in timeline
+            ]
+    return result, is_dynamic, t0
 
 
 def _hls_sequences(previous, tracks):
@@ -969,6 +978,54 @@ def _hls_master(stream_info, public_url, key):
     return _hls_playlist_response(_render_hls_master(tracks, public_url, sid))
 
 
+def _acquire_hls_lock(sid):
+    now = time.monotonic()
+    with SEGMENT_SESSIONS_LOCK:
+        session_info = SEGMENT_SESSIONS.get(sid)
+        if session_info is None or 'hls' not in session_info:
+            return None, Response(status=404)
+        if session_info['expires'] <= now:
+            return None, Response(status=410)
+        session_info['expires'] = now + SEGMENT_SESSION_TTL_SECONDS
+        return CHANNEL_LOCKS.setdefault(('hls_sid', sid), threading.Lock()), None
+
+
+def _get_hls_entry_locked(sid, refresh_if_stale=False):
+    with SEGMENT_SESSIONS_LOCK:
+        session_info = SEGMENT_SESSIONS.get(sid)
+        if session_info is None or 'hls' not in session_info:
+            return None, None, None, Response(status=404)
+        hls = dict(session_info['hls'])
+        hls_entry = HLS_CACHE.get(sid)
+        stale = hls_entry is None or (
+            refresh_if_stale and hls_entry['is_dynamic']
+            and time.monotonic() - hls_entry['time'] >= HLS_REFRESH_SECONDS)
+        if stale:
+            url, user_agent = session_info['manifest_url'], session_info['user_agent']
+            cookies, origins = session_info['cookies'], list(session_info['origins'])
+    if stale:
+        try:
+            tracks, is_dynamic, _, cookies, manifest_url = _load_hls(sid, url, user_agent, cookies, origins, hls)
+        except (requests.RequestException, ET.ParseError, ValueError) as error:
+            _record('cdn_errors', error_type=type(error).__name__)
+            current_app.logger.warning('HLS refresh failed: %s', type(error).__name__)
+            if hls_entry is None:
+                abort(502)
+        else:
+            with SEGMENT_SESSIONS_LOCK:
+                if sid in SEGMENT_SESSIONS:
+                    SEGMENT_SESSIONS[sid].update(origins=origins, cookies=cookies, manifest_url=manifest_url)
+                    session_info = SEGMENT_SESSIONS[sid]
+                hls_entry = {
+                    'tracks': tracks, 'is_dynamic': is_dynamic, 'time': time.monotonic(),
+                    'sequences': _hls_sequences((hls_entry or {}).get('sequences', {}), tracks),
+                    'timescales': (hls_entry or {}).get('timescales', {}),
+                    'rendered': {},
+                }
+                HLS_CACHE[sid] = hls_entry
+    return session_info, hls, hls_entry, None
+
+
 @dash_proxy.route('/hls/<sid>/<kind>/<int:track_idx>.m3u8', methods=['GET', 'HEAD', 'OPTIONS'])
 def hls_media_playlist(sid, kind, track_idx):
     if request.method == 'OPTIONS':
@@ -976,48 +1033,14 @@ def hls_media_playlist(sid, kind, track_idx):
     if kind not in ('video', 'audio'):
         return Response(status=404)
 
-    now = time.monotonic()
-    with SEGMENT_SESSIONS_LOCK:
-        session_info = SEGMENT_SESSIONS.get(sid)
-        if session_info is None or 'hls' not in session_info:
-            return Response(status=404)
-        if session_info['expires'] <= now:
-            return Response(status=410)
-        session_info['expires'] = now + SEGMENT_SESSION_TTL_SECONDS
-        lock = CHANNEL_LOCKS.setdefault(('hls_sid', sid), threading.Lock())
+    lock, error_resp = _acquire_hls_lock(sid)
+    if error_resp is not None:
+        return error_resp
 
     with lock:
-        with SEGMENT_SESSIONS_LOCK:
-            session_info = SEGMENT_SESSIONS.get(sid)
-            if session_info is None:
-                return Response(status=404)
-            hls = dict(session_info['hls'])
-            hls_entry = HLS_CACHE.get(sid)
-            stale = hls_entry is None or (
-                hls_entry['is_dynamic'] and time.monotonic() - hls_entry['time'] >= HLS_REFRESH_SECONDS)
-            if stale:
-                url, user_agent = session_info['manifest_url'], session_info['user_agent']
-                cookies, origins = session_info['cookies'], list(session_info['origins'])
-        if stale:
-            try:
-                tracks, is_dynamic, _, cookies, manifest_url = _load_hls(sid, url, user_agent, cookies, origins, hls)
-            except (requests.RequestException, ET.ParseError, ValueError) as error:
-                _record('cdn_errors', error_type=type(error).__name__)
-                current_app.logger.warning('HLS refresh failed: %s', type(error).__name__)
-                if hls_entry is None:
-                    abort(502)
-            else:
-                with SEGMENT_SESSIONS_LOCK:
-                    if sid in SEGMENT_SESSIONS:
-                        SEGMENT_SESSIONS[sid].update(origins=origins, cookies=cookies, manifest_url=manifest_url)
-                    hls_entry = {
-                        'tracks': tracks, 'is_dynamic': is_dynamic, 'time': time.monotonic(),
-                        'sequences': _hls_sequences((hls_entry or {}).get('sequences', {}), tracks),
-                        'timescales': (hls_entry or {}).get('timescales', {}),
-                        'rendered': {},
-                    }
-                    HLS_CACHE[sid] = hls_entry
-
+        _, hls, hls_entry, error_resp = _get_hls_entry_locked(sid, refresh_if_stale=True)
+        if error_resp is not None:
+            return error_resp
         tracks_list = hls_entry['tracks'].get(kind, [])
         if track_idx < 0 or track_idx >= len(tracks_list):
             return Response(status=404)
@@ -1035,3 +1058,39 @@ def hls_media_playlist(sid, kind, track_idx):
                 entry_bytes['gzip'] = gzip.compress(entry_bytes['raw'], compresslevel=1)
             return _hls_playlist_response(entry_bytes['raw'], entry_bytes['gzip'])
         return _hls_playlist_response(entry_bytes['raw'])
+
+
+@dash_proxy.route('/hls/<sid>/<kind>/<int:track_idx>/init.mp4', methods=['GET', 'HEAD', 'OPTIONS'])
+@dash_proxy.route('/hls/<sid>/<kind>/<int:track_idx>/<int:start>.m4s', methods=['GET', 'HEAD', 'OPTIONS'])
+def hls_segment(sid, kind, track_idx, start=None):
+    if request.method == 'OPTIONS':
+        return Response(status=204)
+    if kind not in ('video', 'audio'):
+        return Response(status=404)
+
+    lock, error_resp = _acquire_hls_lock(sid)
+    if error_resp is not None:
+        return error_resp
+
+    with lock:
+        session_info, hls, hls_entry, error_resp = _get_hls_entry_locked(sid, refresh_if_stale=False)
+        if error_resp is not None:
+            return error_resp
+        tracks_list = hls_entry['tracks'].get(kind, [])
+        if track_idx < 0 or track_idx >= len(tracks_list):
+            return Response(status=404)
+        track = tracks_list[track_idx]
+        if start is None:
+            target_url = track['init_url']
+            hls_init = True
+            hls_t0 = None
+        else:
+            target_url = track['media_url_template'].replace('$Time$', str(start))
+            hls_init = False
+            hls_t0 = Decimal(repr(hls['t0'])) if hls.get('t0') else None
+        hls_timescale = track['timescale']
+
+    return _proxy_upstream_segment(
+        sid, session_info, target_url,
+        hls_kind=kind, hls_init=hls_init, hls_t0=hls_t0, hls_timescale=hls_timescale,
+    )

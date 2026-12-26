@@ -178,6 +178,9 @@ class DashProxyTests(unittest.TestCase):
                     status, body, headers = 404, b'', {}
                 elif self.headers.get('Cookie') != 'CDNAuth=ok':
                     status, body, headers = 403, b'', {}
+                elif self.path.startswith('/live/hls/init_'):
+                    status, headers = 200, {'Content-Type': 'video/mp4'}
+                    body = b'\x00\x00\x00\x08ftyp'
                 elif self.path.startswith('/live/hls/'):
                     status, headers = 200, {'Content-Type': 'video/mp4'}
                     body = moof(int(self.path.split('_')[1].split('.')[0])) + b'mdat-payload'
@@ -748,30 +751,43 @@ class DashProxyTests(unittest.TestCase):
             <SegmentTimeline><S t="{audio_start}" d="192000" r="2"/></SegmentTimeline></SegmentTemplate>
             </Representation></AdaptationSet></Period></MPD>'''
 
-    def hls_playlist(self, kind):
+    def hls_playlist_with_path(self, kind):
         response = self.client.get('/hls-master/1')
         self.assertEqual(response.status_code, 200)
         path = urlsplit(re.search(rf'http://\S+/{kind}/0\.m3u8', response.data.decode())[0]).path
         response = self.client.get(path)
         self.assertEqual(response.status_code, 200)
-        return response.data.decode().splitlines()
+        return path, response.data.decode().splitlines()
+
+    def hls_playlist(self, kind):
+        return self.hls_playlist_with_path(kind)[1]
 
     VIDEO_START = 17000000000000000
     AUDIO_START = 17000000005000000 * 48000 // 10000000
 
     def test_hls_live_window_keeps_counting_with_one_t0_for_all_tracks(self):
         self.hls_manifest(self.VIDEO_START, self.AUDIO_START)
-        video, audio = self.hls_playlist('video'), self.hls_playlist('audio')
+        v_path, video = self.hls_playlist_with_path('video')
+        a_path, audio = self.hls_playlist_with_path('audio')
+        sid = v_path.split('/')[2]
         self.assertIn('#EXT-X-MEDIA-SEQUENCE:0', video)
         self.assertFalse(any(line.startswith(('#EXT-X-PLAYLIST-TYPE', '#EXT-X-START')) for line in video))
-        t0s = {line.split('_hls_t0=')[1].split('&')[0] for line in video + audio if '_hls_t0=' in line}
-        self.assertEqual(t0s, {'1700000000.0'})
+        self.assertEqual(proxy.SEGMENT_SESSIONS[sid]['hls']['t0'], 1700000000.0)
+        v_seg0 = next(line for line in video if line.endswith('.m4s'))
+        a_seg0 = next(line for line in audio if line.endswith('.m4s'))
+        self.assertEqual(v_seg0, f'0/{self.VIDEO_START}.m4s')
+        self.assertEqual(a_seg0, f'0/{self.AUDIO_START}.m4s')
+        self.assertEqual(tfdt_of(self.client.get(urljoin(v_path, v_seg0)).get_data()), 0)
+        self.assertEqual(tfdt_of(self.client.get(urljoin(a_path, a_seg0)).get_data()), 24000)
 
         self.hls_manifest(self.VIDEO_START + 40000000, self.AUDIO_START + 192000)
         self.now += proxy.HLS_REFRESH_SECONDS
-        video = self.hls_playlist('video')
+        v_path, video = self.hls_playlist_with_path('video')
         self.assertIn('#EXT-X-MEDIA-SEQUENCE:1', video)
-        self.assertIn('_hls_t0=1700000000.0&', next(line for line in video if 'v_' in line))
+        self.assertEqual(proxy.SEGMENT_SESSIONS[sid]['hls']['t0'], 1700000000.0)
+        v_seg1 = next(line for line in video if line.endswith('.m4s'))
+        self.assertEqual(v_seg1, f'0/{self.VIDEO_START + 40000000}.m4s')
+        self.assertEqual(tfdt_of(self.client.get(urljoin(v_path, v_seg1)).get_data()), 40000000)
 
     def test_hls_start_over_is_an_event_from_the_programme_start(self):
         self.stream.live = False
@@ -789,9 +805,16 @@ class DashProxyTests(unittest.TestCase):
 
     def test_hls_segments_are_rebased_together_and_keep_cdn_queries_verbatim(self):
         self.hls_manifest(self.VIDEO_START, self.AUDIO_START)
-        lines = {kind: self.hls_playlist(kind) for kind in ('video', 'audio')}
-        video = self.client.get(next(line for line in lines['video'] if 'v_' in line)).get_data()
-        audio = self.client.get(next(line for line in lines['audio'] if 'a_' in line)).get_data()
+        v_path, v_lines = self.hls_playlist_with_path('video')
+        a_path, a_lines = self.hls_playlist_with_path('audio')
+        self.assertIn('#EXT-X-MAP:URI="0/init.mp4"', v_lines)
+        self.assertIn('#EXT-X-MAP:URI="0/init.mp4"', a_lines)
+        v_init = self.client.get(urljoin(v_path, '0/init.mp4'))
+        a_init = self.client.get(urljoin(a_path, '0/init.mp4'))
+        self.assertEqual(v_init.status_code, 200)
+        self.assertEqual(a_init.status_code, 200)
+        video = self.client.get(urljoin(v_path, next(line for line in v_lines if line.endswith('.m4s')))).get_data()
+        audio = self.client.get(urljoin(a_path, next(line for line in a_lines if line.endswith('.m4s')))).get_data()
         self.assertEqual(tfdt_of(video), 0)
         self.assertEqual(tfdt_of(audio), 24000)  # 0.5 s at 48 kHz
         self.assertTrue(video.endswith(b'mdat-payload'))
@@ -800,18 +823,44 @@ class DashProxyTests(unittest.TestCase):
     def test_hls_session_survives_restart(self):
         self.stream.live = False
         self.hls_manifest(self.VIDEO_START, self.AUDIO_START)
-        video = self.hls_playlist('video')
+        v_path, video = self.hls_playlist_with_path('video')
         proxy.init_session_cache(self.app, self.cache_path, self.cache_context)
         with self.app.app_context():
             proxy._persist_sessions(force=True)
         self.restart_cache()
         proxy.HLS_CACHE.clear()
-        path = urlsplit(next(line for line in video if 'v_' in line)).path
-        sid = path.split('/')[2]
+        sid = v_path.split('/')[2]
+        seg_rel = next(line for line in video if line.endswith('.m4s'))
+        self.assertEqual(seg_rel, f'0/{self.VIDEO_START}.m4s')
         with self.app.test_request_context():
             response = proxy.hls_media_playlist(sid, 'video', 0)
         self.assertIn(b'#EXT-X-PLAYLIST-TYPE:EVENT', response.data)
-        self.assertIn(b'http://proxy.test/segproxy/', response.data)
+        self.assertIn(seg_rel.encode(), response.data)
+        self.assertNotIn(b'/segproxy/', response.data)
+
+        # Direct segment fetch with cold HLS_CACHE right after restart also reloads the session.
+        proxy.HLS_CACHE.clear()
+        seg_resp = self.client.get(f'/hls/{sid}/video/0/{self.VIDEO_START}.m4s')
+        self.assertEqual(seg_resp.status_code, 200)
+        self.assertEqual(tfdt_of(seg_resp.get_data()), 0)
+
+    def test_hls_segment_route_errors_and_cors_options(self):
+        self.stream.live = False
+        self.hls_manifest(self.VIDEO_START, self.AUDIO_START)
+        v_path, _ = self.hls_playlist_with_path('video')
+        sid = v_path.split('/')[2]
+
+        opt = self.client.open(f'/hls/{sid}/video/0/init.mp4', method='OPTIONS')
+        self.assertEqual(opt.status_code, 204)
+        self.assertEqual(opt.headers.get('Access-Control-Allow-Origin'), '*')
+
+        self.assertEqual(self.client.get(f'/hls/unknown/video/0/{self.VIDEO_START}.m4s').status_code, 404)
+        self.assertEqual(self.client.get(f'/hls/{sid}/sub/0/{self.VIDEO_START}.m4s').status_code, 404)
+        self.assertEqual(self.client.get(f'/hls/{sid}/video/9/init.mp4').status_code, 404)
+        self.assertEqual(self.client.get(f'/hls/{sid}/video/9/{self.VIDEO_START}.m4s').status_code, 404)
+
+        proxy.SEGMENT_SESSIONS[sid]['expires'] = self.now - 1
+        self.assertEqual(self.client.get(f'/hls/{sid}/video/0/{self.VIDEO_START}.m4s').status_code, 410)
 
 
     def test_hls_playlists_gzip_negotiation_and_vary_header(self):
@@ -875,7 +924,9 @@ class DashProxyTests(unittest.TestCase):
         self.assertEqual(gz.headers.get('Content-Encoding'), 'gzip')
         self.assertEqual(gz.data, gz_cached.data)
         self.assertEqual(gzip.decompress(gz.data), plain.data)
-        self.assertGreater(len(plain.data) / len(gz.data), 10)
+        self.assertLess(len(plain.data), 35000)
+        self.assertGreater(len(plain.data) / len(gz.data), 5)
+        self.assertNotIn(b'/segproxy/', plain.data)
         self.assertNotIn(b'#EXT-X-ENDLIST', plain.data)
         self.assertEqual(plain.data.decode().count('#EXTINF:'), 600)
 
@@ -916,12 +967,14 @@ class HlsChasePlayTests(unittest.TestCase):
   </Period>
 </MPD>"""
         origins = []
-        tracks, is_dynamic, _ = dash_proxy._parse_hls_tracks(mpd, 'https://cdn.example.com/index.mpd', 'http://local:5050/segproxy/sid1/', origins)
+        tracks, is_dynamic, t0 = dash_proxy._parse_hls_tracks(mpd, 'https://cdn.example.com/index.mpd', 'http://local:5050/segproxy/sid1/', origins)
         self.assertTrue(is_dynamic)
+        self.assertEqual(t0, 1795127100.0)
         self.assertEqual(len(tracks['video']), 1)
         self.assertEqual(len(tracks['audio']), 1)
         self.assertEqual(len(tracks['video'][0]['segments']), 3)
-        self.assertIn('_hls_t0=', tracks['video'][0]['segments'][0][1])
+        self.assertEqual(tracks['video'][0]['init'], '0/init.mp4')
+        self.assertEqual(tracks['video'][0]['segments'][0][1], '0/17951271000000000.m4s')
 
         master = dash_proxy._render_hls_master(tracks, 'http://local:5050', 'sid1').decode()
         self.assertIn('#EXT-X-VERSION:7', master)
