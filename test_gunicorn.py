@@ -24,6 +24,8 @@ class GunicornConfigTests(unittest.TestCase):
         config = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(config)
         config.on_starting(SimpleNamespace(cfg=SimpleNamespace(workers=1, preload_app=False)))
+        self.assertGreater(config.keepalive, 0)
+        self.assertLess(config.keepalive, config.graceful_timeout)
         for workers, preload in ((2, False), (1, True)):
             with self.subTest(workers=workers, preload=preload), self.assertRaises(RuntimeError):
                 config.on_starting(SimpleNamespace(cfg=SimpleNamespace(workers=workers, preload_app=preload)))
@@ -90,10 +92,25 @@ from app import app
                                 response.begin()
                                 self.assertEqual(json.loads(response.read()), {'status': 'ok'})
                         self.assertLess(time.monotonic() - started, 1.5, 'Closing clients blocked the accept loop')
-                    started = time.monotonic()
-                    process.terminate()
-                    self.assertEqual(process.wait(timeout=5), 0)
-                    self.assertLess(time.monotonic() - started, 4)
+                    keepalive_conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                    try:
+                        keepalive_conn.request('GET', '/health')
+                        r1 = keepalive_conn.getresponse()
+                        self.assertEqual(json.loads(r1.read()), {'status': 'ok'})
+                        first_sock = keepalive_conn.sock
+                        self.assertIsNotNone(first_sock)
+                        first_local = first_sock.getsockname()
+                        keepalive_conn.request('GET', '/health')
+                        r2 = keepalive_conn.getresponse()
+                        self.assertEqual(json.loads(r2.read()), {'status': 'ok'})
+                        self.assertIs(keepalive_conn.sock, first_sock)
+                        self.assertEqual(keepalive_conn.sock.getsockname(), first_local)
+                        started = time.monotonic()
+                        process.terminate()
+                        self.assertEqual(process.wait(timeout=5), 0)
+                        self.assertLess(time.monotonic() - started, 4)
+                    finally:
+                        keepalive_conn.close()
                     self.assertTrue((path / 'guide-stopped').exists())
                     self.assertTrue((path / 'storage/dash-sessions.json').exists())
                     logs.seek(0)

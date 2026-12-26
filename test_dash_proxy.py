@@ -1,3 +1,4 @@
+import gzip
 import threading
 import json
 import os
@@ -812,6 +813,79 @@ class DashProxyTests(unittest.TestCase):
         self.assertIn(b'#EXT-X-PLAYLIST-TYPE:EVENT', response.data)
         self.assertIn(b'http://proxy.test/segproxy/', response.data)
 
+
+    def test_hls_playlists_gzip_negotiation_and_vary_header(self):
+        self.stream.live = False
+        self.hls_manifest(self.VIDEO_START, self.AUDIO_START)
+        master_plain = self.client.get('/hls-master/1')
+        self.assertEqual(master_plain.status_code, 200)
+        self.assertNotIn('Content-Encoding', master_plain.headers)
+        self.assertEqual(master_plain.headers.get('Vary'), 'Accept-Encoding')
+
+        media_path = urlsplit(re.search(r'http://\S+/video/0\.m3u8', master_plain.data.decode())[0]).path
+        media_plain = self.client.get(media_path)
+        self.assertEqual(media_plain.status_code, 200)
+        self.assertNotIn('Content-Encoding', media_plain.headers)
+        self.assertEqual(media_plain.headers.get('Vary'), 'Accept-Encoding')
+
+        for header in ('gzip', 'gzip, deflate, br', 'x-gzip', '*', 'deflate;q=0.5, gzip;q=0.8'):
+            with self.subTest(accept_encoding=header):
+                m_resp = self.client.get('/hls-master/1', headers={'Accept-Encoding': header})
+                self.assertEqual(m_resp.headers.get('Content-Encoding'), 'gzip')
+                self.assertEqual(m_resp.headers.get('Vary'), 'Accept-Encoding')
+                self.assertEqual(gzip.decompress(m_resp.data), master_plain.data)
+
+                v_resp = self.client.get(media_path, headers={'Accept-Encoding': header})
+                self.assertEqual(v_resp.headers.get('Content-Encoding'), 'gzip')
+                self.assertEqual(v_resp.headers.get('Vary'), 'Accept-Encoding')
+                self.assertEqual(gzip.decompress(v_resp.data), media_plain.data)
+
+        for header in ('', 'identity', 'br', 'gzip;q=0', 'gzip;q=0, *;q=1', 'x-gzip;q=0, *;q=1', 'gzip;q=bad'):
+            with self.subTest(no_gzip=header):
+                headers = {'Accept-Encoding': header} if header else {}
+                resp = self.client.get(media_path, headers=headers)
+                self.assertNotIn('Content-Encoding', resp.headers)
+                self.assertEqual(resp.headers.get('Vary'), 'Accept-Encoding')
+                self.assertEqual(resp.data, media_plain.data)
+
+    def test_hls_large_event_playlist_compresses_and_invalidates_on_refresh(self):
+        self.stream.live = False
+        token = 'x' * 200
+        def make_mpd(repeats, kind='dynamic'):
+            return f"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="{kind}"><Period>
+                <AdaptationSet contentType="video"><Representation id="v" bandwidth="3400000" codecs="hvc1">
+                <SegmentTemplate timescale="10000000" initialization="hls/init_v.mp4" media="hls/v_$Time$.m4s?sig={token}">
+                <SegmentTimeline><S t="{self.VIDEO_START}" d="40000000" r="{repeats}"/></SegmentTimeline></SegmentTemplate>
+                </Representation></AdaptationSet>
+                <AdaptationSet contentType="audio" lang="slk"><Representation id="a" bandwidth="128000" codecs="mp4a.40.2">
+                <SegmentTemplate timescale="48000" initialization="hls/init_a.mp4" media="hls/a_$Time$.m4s?sig={token}">
+                <SegmentTimeline><S t="{self.AUDIO_START}" d="192000" r="{repeats}"/></SegmentTimeline></SegmentTemplate>
+                </Representation></AdaptationSet></Period></MPD>"""
+
+        type(self).manifest = make_mpd(599, 'dynamic')
+        master = self.client.get('/hls-master/1')
+        media_path = urlsplit(re.search(r'http://\S+/video/0\.m3u8', master.data.decode())[0]).path
+
+        with patch.object(proxy, '_render_hls_media', wraps=proxy._render_hls_media) as render_spy:
+            plain = self.client.get(media_path)
+            gz = self.client.get(media_path, headers={'Accept-Encoding': 'gzip'})
+            gz_cached = self.client.get(media_path, headers={'Accept-Encoding': 'gzip'})
+            self.assertEqual(render_spy.call_count, 1)
+
+        self.assertEqual(gz.headers.get('Content-Encoding'), 'gzip')
+        self.assertEqual(gz.data, gz_cached.data)
+        self.assertEqual(gzip.decompress(gz.data), plain.data)
+        self.assertGreater(len(plain.data) / len(gz.data), 10)
+        self.assertNotIn(b'#EXT-X-ENDLIST', plain.data)
+        self.assertEqual(plain.data.decode().count('#EXTINF:'), 600)
+
+        type(self).manifest = make_mpd(600, 'static')
+        self.now += proxy.HLS_REFRESH_SECONDS
+        plain_after = self.client.get(media_path)
+        gz_after = self.client.get(media_path, headers={'Accept-Encoding': 'gzip'})
+        self.assertIn(b'#EXT-X-ENDLIST', plain_after.data)
+        self.assertEqual(plain_after.data.decode().count('#EXTINF:'), 601)
+        self.assertEqual(gzip.decompress(gz_after.data), plain_after.data)
 
 class HlsChasePlayTests(unittest.TestCase):
     def test_hls_event_chase_play_and_tfdt_rebase(self):

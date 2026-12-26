@@ -1,4 +1,5 @@
 import atexit
+import gzip
 import hashlib
 import json
 import math
@@ -848,9 +849,51 @@ def _render_hls_media(track, is_dynamic, started_dynamic, media_sequence=0, live
     return ('\n'.join(lines) + '\n').encode('utf-8')
 
 
-def _hls_playlist_response(body):
-    return apply_cors_headers(Response(body, mimetype='application/vnd.apple.mpegurl',
-                                       headers={'Cache-Control': 'no-cache'}))
+def _accepts_gzip():
+    header = request.headers.get('Accept-Encoding', '')
+    if not header:
+        return False
+    gzip_q = None
+    wildcard_q = None
+    for item in header.split(','):
+        parts = [part.strip() for part in item.split(';')]
+        coding = parts[0].lower()
+        if coding not in ('gzip', 'x-gzip', '*'):
+            continue
+        q = 1.0
+        valid = True
+        for param in parts[1:]:
+            if '=' not in param:
+                continue
+            key, val = (p.strip().lower() for p in param.split('=', 1))
+            if key == 'q':
+                try:
+                    q = float(val)
+                except ValueError:
+                    valid = False
+                    break
+                if not math.isfinite(q) or not 0.0 <= q <= 1.0:
+                    valid = False
+                break
+        if not valid:
+            continue
+        if coding in ('gzip', 'x-gzip'):
+            gzip_q = q if gzip_q is None else max(gzip_q, q)
+        else:
+            wildcard_q = q if wildcard_q is None else max(wildcard_q, q)
+    if gzip_q is not None:
+        return gzip_q > 0
+    return wildcard_q is not None and wildcard_q > 0
+
+
+def _hls_playlist_response(body, gzipped=None):
+    headers = {'Cache-Control': 'no-cache', 'Vary': 'Accept-Encoding'}
+    if _accepts_gzip():
+        payload = gzipped if gzipped is not None else gzip.compress(body, compresslevel=1)
+        headers['Content-Encoding'] = 'gzip'
+    else:
+        payload = body
+    return apply_cors_headers(Response(payload, mimetype='application/vnd.apple.mpegurl', headers=headers))
 
 
 def _load_hls(sid, url, user_agent, cookies, origins, hls):
@@ -917,7 +960,7 @@ def _hls_master(stream_info, public_url, key):
             'live_windows': {}, 'live': hls['live'], 'hls': hls,
         }
         HLS_CACHE[sid] = {'tracks': tracks, 'is_dynamic': is_dynamic, 'time': now,
-                          'sequences': _hls_sequences({}, tracks), 'timescales': {}}
+                          'sequences': _hls_sequences({}, tracks), 'timescales': {}, 'rendered': {}}
         if key is not None:
             CHANNEL_SESSIONS[key] = sid
     if not cached:
@@ -971,13 +1014,24 @@ def hls_media_playlist(sid, kind, track_idx):
                         'tracks': tracks, 'is_dynamic': is_dynamic, 'time': time.monotonic(),
                         'sequences': _hls_sequences((hls_entry or {}).get('sequences', {}), tracks),
                         'timescales': (hls_entry or {}).get('timescales', {}),
+                        'rendered': {},
                     }
                     HLS_CACHE[sid] = hls_entry
 
-    tracks_list = hls_entry['tracks'].get(kind, [])
-    if track_idx < 0 or track_idx >= len(tracks_list):
-        return Response(status=404)
-    media_sequence = hls_entry['sequences'].get((kind, track_idx), (0,))[0]
-    body = _render_hls_media(tracks_list[track_idx], hls_entry['is_dynamic'], hls['started_dynamic'],
-                             media_sequence, hls['live'])
-    return _hls_playlist_response(body)
+        tracks_list = hls_entry['tracks'].get(kind, [])
+        if track_idx < 0 or track_idx >= len(tracks_list):
+            return Response(status=404)
+        rendered_cache = hls_entry.setdefault('rendered', {})
+        cache_key = (kind, track_idx)
+        entry_bytes = rendered_cache.get(cache_key)
+        if entry_bytes is None:
+            media_sequence = hls_entry['sequences'].get(cache_key, (0,))[0]
+            body = _render_hls_media(tracks_list[track_idx], hls_entry['is_dynamic'], hls['started_dynamic'],
+                                     media_sequence, hls['live'])
+            entry_bytes = {'raw': body, 'gzip': None}
+            rendered_cache[cache_key] = entry_bytes
+        if _accepts_gzip():
+            if entry_bytes['gzip'] is None:
+                entry_bytes['gzip'] = gzip.compress(entry_bytes['raw'], compresslevel=1)
+            return _hls_playlist_response(entry_bytes['raw'], entry_bytes['gzip'])
+        return _hls_playlist_response(entry_bytes['raw'])

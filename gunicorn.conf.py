@@ -7,8 +7,8 @@ threads = 16
 preload_app = False
 timeout = 60
 graceful_timeout = 8
-# Short-lived DASH requests should drain promptly during a container restart.
-keepalive = 0
+# Reuse TCP connections across frequent HLS playlist polls and segment fetches while staying below graceful_timeout.
+keepalive = 5
 control_socket_disable = True
 worker_tmp_dir = '/dev/shm'
 accesslog = None
