@@ -314,9 +314,18 @@ class XtreamTests(unittest.TestCase):
             self.assertEqual(self.client.get('/live/iptv/local-secret/4099.mpd').status_code, 200)
             self.assertEqual(self.client.get('/live/iptv/local-secret/4099.ts').status_code, 200)
             self.assertEqual(manifest.call_args.args[2], '4099')
+        with patch('xtream.proxy_hls_master', return_value=Response('#EXTM3U\n', mimetype='application/vnd.apple.mpegurl')) as hls_mock:
+            self.assertEqual(self.client.get('/live/iptv/local-secret/4099.m3u8').status_code, 200)
+            self.assertEqual(hls_mock.call_args.args[2], '4099')
+        opt = self.client.options('/live/iptv/local-secret/4099.m3u8')
+        self.assertEqual(opt.status_code, 204)
+        self.assertIn('Access-Control-Allow-Origin', opt.headers)
         playlist = self.client.get('/get.php', query_string=self.query)
         self.assertIn('/live/iptv/local-secret/4099.mpd', playlist.get_data(as_text=True))
-        self.assertEqual(self.client.get('/live/iptv/local-secret/4099.m3u8').status_code, 415)
+        hls_playlist = self.client.get('/get.php', query_string=dict(self.query, output='m3u8'))
+        self.assertEqual(hls_playlist.status_code, 200)
+        self.assertIn('/live/iptv/local-secret/4099.m3u8', hls_playlist.get_data(as_text=True))
+        self.assertEqual(self.client.get('/live/iptv/local-secret/4099.mkv').status_code, 415)
         self.assertEqual(self.client.get('/get.php', query_string=dict(self.query, output='ts')).status_code, 400)
 
 

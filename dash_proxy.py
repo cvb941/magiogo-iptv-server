@@ -12,6 +12,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from bisect import bisect_left
+from collections import OrderedDict
 from decimal import Decimal, InvalidOperation
 from http.cookiejar import Cookie
 from pathlib import Path
@@ -61,7 +62,65 @@ def _dash_proxy_cors(response):
     return apply_cors_headers(response)
 
 
-CDN_ADAPTER = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+CDN_ADAPTER = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+
+
+class _SegmentCache:
+    """Thread-safe in-memory LRU cache for immutable init segments and recent media segments."""
+
+    INIT_TTL_SECONDS = 1800
+    SEGMENT_TTL_SECONDS = 300
+    MAX_ITEM_BYTES = 8 * 1024 * 1024
+
+    def __init__(self, max_mb=None):
+        if max_mb is None:
+            try:
+                max_mb = max(0, int(os.environ.get('MAGIO_SEGMENT_CACHE_MB', '48')))
+            except ValueError:
+                max_mb = 48
+        self.max_bytes = max_mb * 1024 * 1024
+        self._entries = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        if self.max_bytes <= 0:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            expires, data, headers = item
+            if expires <= now:
+                del self._entries[key]
+                self._bytes -= len(data)
+                return None
+            self._entries.move_to_end(key)
+            return data, headers
+
+    def put(self, key, data, headers, ttl):
+        size = len(data)
+        if self.max_bytes <= 0 or size == 0 or size > self.MAX_ITEM_BYTES or size > self.max_bytes:
+            return
+        expires = time.monotonic() + ttl
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._bytes -= len(old[1])
+            while self._bytes + size > self.max_bytes and self._entries:
+                _, (_, evicted_data, _) = self._entries.popitem(last=False)
+                self._bytes -= len(evicted_data)
+            self._entries[key] = (expires, data, dict(headers))
+            self._bytes += size
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+
+
+SEGMENT_CACHE = _SegmentCache()
 atexit.register(CDN_ADAPTER.close)
 
 
@@ -78,6 +137,7 @@ def session_counts():
 
 
 def init_session_cache(app, path, context):
+    SEGMENT_CACHE.clear()
     cache = {
         'path': Path(path), 'context': hashlib.sha256(json.dumps(context).encode()).hexdigest(),
         'lock': threading.Lock(), 'written_at': float('-inf'),
@@ -614,20 +674,51 @@ def segment_proxy(sid, origin_id, subpath):
 
 
 def _proxy_upstream_segment(sid, session_info, target_url, hls_kind=None, hls_init=False, hls_t0=None, hls_timescale=0):
+    cacheable = request.method == 'GET' and 'Range' not in request.headers and SEGMENT_CACHE.max_bytes > 0
+    cache_key = (target_url, str(hls_t0) if hls_t0 else '', bool(hls_init))
+    if cacheable:
+        cached = SEGMENT_CACHE.get(cache_key)
+        if cached is not None:
+            _record('segment_cache_hits')
+            return Response(cached[0], status=200, headers=cached[1])
+
     headers = {'User-Agent': session_info['user_agent'], 'Accept-Encoding': 'identity'}
     headers.update((name, request.headers[name]) for name in ('Range', 'If-Range') if name in request.headers)
-    try:
-        with _CDNSession() as session:
-            upstream = session.get(target_url, cookies=session_info['cookies'], headers=headers, stream=True, timeout=15)
-    except requests.RequestException:
-        abort(502)
+    upstream = None
+    for attempt in range(2):
+        try:
+            with _CDNSession() as session:
+                upstream = session.get(target_url, cookies=session_info['cookies'], headers=headers, stream=True, timeout=15)
+        except requests.RequestException:
+            if attempt == 0:
+                time.sleep(0.15)
+                continue
+            abort(502)
+        if upstream.status_code in (502, 503, 504) and attempt == 0:
+            upstream.close()
+            time.sleep(0.15)
+            continue
+        break
 
     if upstream.status_code in (401, 403, 410):
         _invalidate_session(sid)
     else:
         _persist_sessions()
 
+    resp_headers = {}
+    for name in ('Content-Type', 'Content-Range', 'Accept-Ranges', 'ETag', 'Last-Modified'):
+        if name in upstream.headers:
+            resp_headers[name] = upstream.headers[name]
+    if 'Content-Length' in upstream.headers and not upstream.headers.get('Content-Encoding'):
+        resp_headers['Content-Length'] = upstream.headers['Content-Length']
+
+    ttl = SEGMENT_CACHE.INIT_TTL_SECONDS if hls_init else SEGMENT_CACHE.SEGMENT_TTL_SECONDS
+    store_in_cache = cacheable and upstream.status_code == 200
+
     def chunks():
+        buf = bytearray() if store_in_cache else None
+        too_large = False
+        completed = False
         try:
             if hls_init and hls_kind and upstream.status_code == 200:
                 data = upstream.content
@@ -637,7 +728,12 @@ def _proxy_upstream_segment(sid, session_info, target_url, hls_kind=None, hls_in
                         entry = HLS_CACHE.get(sid)
                         if entry is not None:
                             entry.setdefault('timescales', {})[hls_kind] = ts
+                if buf is not None and len(data) <= SEGMENT_CACHE.MAX_ITEM_BYTES:
+                    buf.extend(data)
+                elif buf is not None:
+                    too_large = True
                 yield data
+                completed = True
                 return
             if hls_t0 and hls_kind and upstream.status_code == 200:
                 with SEGMENT_SESSIONS_LOCK:
@@ -650,22 +746,41 @@ def _proxy_upstream_segment(sid, session_info, target_url, hls_kind=None, hls_in
                     if _moof_end(head) is not None or len(head) >= HLS_MAX_HEAD_BYTES:
                         break
                 if head:
-                    yield _rebase_moof_tfdt(head, hls_t0, ts)
-                yield from it
+                    rebased = _rebase_moof_tfdt(head, hls_t0, ts)
+                    if buf is not None:
+                        if len(buf) + len(rebased) <= SEGMENT_CACHE.MAX_ITEM_BYTES:
+                            buf.extend(rebased)
+                        else:
+                            too_large = True
+                    yield rebased
+                for chunk in it:
+                    if buf is not None and not too_large:
+                        if len(buf) + len(chunk) <= SEGMENT_CACHE.MAX_ITEM_BYTES:
+                            buf.extend(chunk)
+                        else:
+                            too_large = True
+                    yield chunk
+                completed = True
                 return
-            yield from upstream.iter_content(chunk_size=65536)
+            for chunk in upstream.iter_content(chunk_size=65536):
+                if buf is not None and not too_large:
+                    if len(buf) + len(chunk) <= SEGMENT_CACHE.MAX_ITEM_BYTES:
+                        buf.extend(chunk)
+                    else:
+                        too_large = True
+                yield chunk
+            completed = True
         except requests.RequestException as error:
             _record('cdn_errors', error_type=type(error).__name__)
             raise
         finally:
             upstream.close()
+            if completed and buf is not None and not too_large and len(buf) > 0:
+                SEGMENT_CACHE.put(cache_key, bytes(buf), resp_headers, ttl)
 
     response = Response(stream_with_context(chunks()), status=upstream.status_code)
-    for name in ('Content-Type', 'Content-Range', 'Accept-Ranges', 'ETag', 'Last-Modified'):
-        if name in upstream.headers:
-            response.headers[name] = upstream.headers[name]
-    if 'Content-Length' in upstream.headers and not upstream.headers.get('Content-Encoding'):
-        response.headers['Content-Length'] = upstream.headers['Content-Length']
+    for name, value in resp_headers.items():
+        response.headers[name] = value
     response.call_on_close(upstream.close)
     return response
 
@@ -699,10 +814,14 @@ def _parse_hls_tracks(content, manifest_url, proxy_base=None, origins=None, t0=N
     for aset in root.findall('.//' + namespace + 'AdaptationSet'):
         ctype = (aset.get('contentType') or '').lower()
         mime = (aset.get('mimeType') or '').lower()
+        aset_codecs = (aset.get('codecs') or '').lower()
         if 'video' in ctype or 'video' in mime:
             kind = 'video'
         elif 'audio' in ctype or 'audio' in mime:
             kind = 'audio'
+        elif (ctype in ('text', 'subtitles') or 'vtt' in mime or 'ttml' in mime
+              or 'text/' in mime or aset_codecs.startswith(('wvtt', 'stpp'))):
+            kind = 'subtitles'
         else:
             continue
 
@@ -714,76 +833,92 @@ def _parse_hls_tracks(content, manifest_url, proxy_base=None, origins=None, t0=N
         reps = aset.findall(namespace + 'Representation')
         if not reps:
             continue
-        rep = max(reps, key=lambda r: int(r.get('bandwidth') or 0))
-        rep_base = aset_base
-        rep_base_el = rep.find(namespace + 'BaseURL')
-        if rep_base_el is not None and rep_base_el.text:
-            rep_base = urljoin(aset_base, rep_base_el.text.strip())
+        selected_reps = reps if kind == 'video' else [max(reps, key=lambda r: int(r.get('bandwidth') or 0))]
+        seen_video = set()
+        for rep in selected_reps:
+            rep_base = aset_base
+            rep_base_el = rep.find(namespace + 'BaseURL')
+            if rep_base_el is not None and rep_base_el.text:
+                rep_base = urljoin(aset_base, rep_base_el.text.strip())
 
-        st = rep.find(namespace + 'SegmentTemplate')
-        if st is None:
-            st = aset.find(namespace + 'SegmentTemplate')
-        if st is None:
-            continue
-        tl = st.find(namespace + 'SegmentTimeline')
-        if tl is None:
-            continue
+            st = rep.find(namespace + 'SegmentTemplate')
+            if st is None:
+                st = aset.find(namespace + 'SegmentTemplate')
+            if st is None:
+                continue
+            tl = st.find(namespace + 'SegmentTimeline')
+            if tl is None:
+                continue
 
-        timescale = int(st.get('timescale') or 1)
-        bw = rep.get('bandwidth') or '0'
-        rid = rep.get('id') or ''
-        init_tpl = (st.get('initialization') or '').replace('$RepresentationID$', rid).replace('$Bandwidth$', bw)
-        media_tpl = (st.get('media') or '').replace('$RepresentationID$', rid).replace('$Bandwidth$', bw)
-        if not init_tpl or not media_tpl:
-            continue
+            timescale = int(st.get('timescale') or 1)
+            bw = rep.get('bandwidth') or '0'
+            rid = rep.get('id') or ''
+            init_tpl = (st.get('initialization') or '').replace('$RepresentationID$', rid).replace('$Bandwidth$', bw)
+            media_tpl = (st.get('media') or '').replace('$RepresentationID$', rid).replace('$Bandwidth$', bw)
+            if not media_tpl or (kind != 'subtitles' and not init_tpl):
+                continue
 
-        timeline = []
-        t = 0
-        for s in tl.findall(namespace + 'S'):
-            if s.get('t') is not None:
-                t = int(s.get('t'))
-            d = int(s.get('d'))
-            for _ in range(max(0, int(s.get('r') or 0)) + 1):
-                timeline.append((t, d))
-                t += d
-        if not timeline:
-            continue
+            codecs = rep.get('codecs') or aset.get('codecs') or ''
+            bw_int = int(bw) if bw.isdigit() else 0
+            if kind == 'video':
+                vkey = (bw_int, rep.get('width'), rep.get('height'), codecs)
+                if vkey in seen_video:
+                    continue
+                seen_video.add(vkey)
 
-        codecs = rep.get('codecs') or aset.get('codecs') or ''
-        lang = (aset.get('lang') or '').lower()
-        init_url = validate_url(urljoin(rep_base, init_tpl))
-        media_url_template = validate_url(urljoin(rep_base, media_tpl))
-        found.append((kind, timescale, timeline, {
-            'init_url': init_url,
-            'media_url_template': media_url_template,
-            'timescale': timescale,
-            '_timeline': timeline,
-            'bandwidth': int(bw) if bw.isdigit() else 0,
-            'codecs': codecs,
-            'width': rep.get('width'),
-            'height': rep.get('height'),
-            'lang': lang,
-            'name': HLS_AUDIO_NAMES.get(lang, lang.upper() if lang else 'Audio'),
-        }))
+            timeline = []
+            t = 0
+            for s in tl.findall(namespace + 'S'):
+                if s.get('t') is not None:
+                    t = int(s.get('t'))
+                dur_val = int(s.get('d'))
+                for _ in range(max(0, int(s.get('r') or 0)) + 1):
+                    timeline.append((t, dur_val))
+                    t += dur_val
+            if not timeline:
+                continue
+
+            lang = (aset.get('lang') or '').lower()
+            default_name = 'Subtitles' if kind == 'subtitles' else 'Audio'
+            init_url = validate_url(urljoin(rep_base, init_tpl)) if init_tpl else None
+            media_url_template = validate_url(urljoin(rep_base, media_tpl))
+            found.append((kind, timescale, timeline, {
+                'init_url': init_url,
+                'media_url_template': media_url_template,
+                'timescale': timescale,
+                '_timeline': timeline,
+                'bandwidth': bw_int,
+                'codecs': codecs,
+                'width': rep.get('width'),
+                'height': rep.get('height'),
+                'lang': lang,
+                'name': HLS_AUDIO_NAMES.get(lang, lang.upper() if lang else default_name),
+            }))
 
     if not any(kind == 'video' for kind, *_ in found):
         raise ValueError('No video tracks in DASH manifest')
     if t0 is None:
-        t0 = min(Decimal(timeline[0][0]) / timescale for _, timescale, timeline, _ in found)
+        av_found = [item for item in found if item[0] in ('video', 'audio')]
+        t0 = min(Decimal(timeline[0][0]) / timescale for _, timescale, timeline, _ in av_found)
         # Only epoch-based timelines need rebasing; ones that already start near zero stay as they are.
         t0 = float(t0) if t0 > 86400 else 0.0
 
-    videos, audios = [], []
+    videos, audios, subtitles = [], [], []
     for kind, timescale, timeline, track in found:
-        (videos if kind == 'video' else audios).append(track)
+        if kind == 'video':
+            videos.append(track)
+        elif kind == 'audio':
+            audios.append(track)
+        else:
+            subtitles.append(track)
     videos.sort(key=lambda v: v['bandwidth'], reverse=True)
-    result = {'video': [videos[0]], 'audio': audios}
+    result = {'video': videos, 'audio': audios, 'subtitles': subtitles}
     for kind, items in result.items():
         for track_idx, track in enumerate(items):
             ts = track['timescale']
             timeline = track.pop('_timeline')
             # Relative to /hls/<sid>/<kind>/<track_idx>.m3u8 to keep playlists compact.
-            track['init'] = f'{track_idx}/init.mp4'
+            track['init'] = f'{track_idx}/init.mp4' if track.get('init_url') else None
             track['segments'] = [
                 (duration / ts, f'{track_idx}/{start}.m4s', start)
                 for start, duration in timeline
@@ -809,6 +944,7 @@ def _render_hls_master(tracks, public_url, sid):
     base = public_url.rstrip('/')
     lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-INDEPENDENT-SEGMENTS']
     audios = tracks['audio']
+    subtitles = tracks.get('subtitles') or []
     default_idx = next((i for i, a in enumerate(audios) if a['lang'] in ('slo', 'slk')), 0)
     audio_codecs = audios[default_idx]['codecs'] if audios else ''
     for i, a in enumerate(audios):
@@ -818,17 +954,25 @@ def _render_hls_master(tracks, public_url, sid):
             f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="{a["name"]}"{lang_attr},'
             f'DEFAULT={is_def},AUTOSELECT=YES,URI="{base}/hls/{sid}/audio/{i}.m3u8"'
         )
-    v = tracks['video'][0]
-    codecs = ','.join(c for c in (v['codecs'], audio_codecs) if c)
-    attrs = [f'BANDWIDTH={v["bandwidth"] or 3400000}']
-    if v.get('width') and v.get('height'):
-        attrs.append(f'RESOLUTION={v["width"]}x{v["height"]}')
-    if codecs:
-        attrs.append(f'CODECS="{codecs}"')
-    if audios:
-        attrs.append('AUDIO="audio"')
-    lines.append(f'#EXT-X-STREAM-INF:{",".join(attrs)}')
-    lines.append(f'{base}/hls/{sid}/video/0.m3u8')
+    for i, s in enumerate(subtitles):
+        lang_attr = f',LANGUAGE="{s["lang"]}"' if s['lang'] else ''
+        lines.append(
+            f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="{s["name"]}"{lang_attr},'
+            f'DEFAULT=NO,AUTOSELECT=YES,URI="{base}/hls/{sid}/subtitles/{i}.m3u8"'
+        )
+    for i, v in enumerate(tracks['video']):
+        codecs = ','.join(c for c in (v['codecs'], audio_codecs) if c)
+        attrs = [f'BANDWIDTH={v["bandwidth"] or 3400000}']
+        if v.get('width') and v.get('height'):
+            attrs.append(f'RESOLUTION={v["width"]}x{v["height"]}')
+        if codecs:
+            attrs.append(f'CODECS="{codecs}"')
+        if audios:
+            attrs.append('AUDIO="audio"')
+        if subtitles:
+            attrs.append('SUBTITLES="subs"')
+        lines.append(f'#EXT-X-STREAM-INF:{",".join(attrs)}')
+        lines.append(f'{base}/hls/{sid}/video/{i}.m3u8')
     return ('\n'.join(lines) + '\n').encode('utf-8')
 
 
@@ -897,12 +1041,14 @@ def _render_hls_media(track, is_dynamic, started_dynamic, media_sequence=0, live
                 continue
             if idx > 0:
                 lines.append('#EXT-X-DISCONTINUITY')
-            lines.append(f'#EXT-X-MAP:URI="{part["init"]}"')
+            if part.get('init'):
+                lines.append(f'#EXT-X-MAP:URI="{part["init"]}"')
             for dur, url, _ in part['segments']:
                 lines.append(f'#EXTINF:{dur:.6f},')
                 lines.append(url)
     else:
-        lines.append(f'#EXT-X-MAP:URI="{track["init"]}"')
+        if track.get('init'):
+            lines.append(f'#EXT-X-MAP:URI="{track["init"]}"')
         for dur, url, _ in track['segments']:
             lines.append(f'#EXTINF:{dur:.6f},')
             lines.append(url)
@@ -1209,7 +1355,7 @@ def _get_hls_entry_locked(sid, refresh_if_stale=False):
 def hls_media_playlist(sid, kind, track_idx):
     if request.method == 'OPTIONS':
         return Response(status=204)
-    if kind not in ('video', 'audio'):
+    if kind not in ('video', 'audio', 'subtitles'):
         return Response(status=404)
 
     lock, error_resp = _acquire_hls_lock(sid)
@@ -1244,7 +1390,7 @@ def hls_media_playlist(sid, kind, track_idx):
 def hls_segment(sid, kind, track_idx, start=None):
     if request.method == 'OPTIONS':
         return Response(status=204)
-    if kind not in ('video', 'audio'):
+    if kind not in ('video', 'audio', 'subtitles'):
         return Response(status=404)
 
     lock, error_resp = _acquire_hls_lock(sid)
@@ -1267,13 +1413,15 @@ def hls_segment(sid, kind, track_idx, start=None):
         return Response(status=404)
     track = tracks_list[track_idx]
     if start is None:
+        if not track.get('init_url'):
+            return Response(status=404)
         target_url = track['init_url']
         hls_init = True
         hls_t0 = None
     else:
         target_url = track['media_url_template'].replace('$Time$', str(start))
         hls_init = False
-        t0 = session_info['hls'].get('t0')
+        t0 = session_info['hls'].get('t0') if kind != 'subtitles' else None
         hls_t0 = Decimal(repr(t0)) if t0 else None
     hls_timescale = track['timescale']
 
