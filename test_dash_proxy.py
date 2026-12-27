@@ -1030,3 +1030,118 @@ class HlsChasePlayTests(unittest.TestCase):
         rebased = dash_proxy._rebase_moof_tfdt(moof_box, 1795127100.0, 10000000)
         new_bmdt = struct.unpack('>Q', rebased[28:36])[0]
         self.assertEqual(new_bmdt, 80000000)
+
+
+class StitchedHlsTests(unittest.TestCase):
+    def _make_mpd(self, start_t, count, dur=10, timescale=1):
+        lines = [
+            '<?xml version="1.0"?>',
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">',
+            '  <Period>',
+            '    <AdaptationSet contentType="video" mimeType="video/mp4">',
+            '      <Representation id="v1" bandwidth="2000000" width="1280" height="720" codecs="avc1.4d401f">',
+            f'        <SegmentTemplate timescale="{timescale}" initialization="init.mp4" media="$Time$.m4s">',
+            f'          <SegmentTimeline><S t="{start_t}" d="{dur}" r="{count - 1}"/></SegmentTimeline>',
+            '        </SegmentTemplate>',
+            '      </Representation>',
+            '    </AdaptationSet>',
+            '  </Period>',
+            '</MPD>',
+        ]
+        return '\n'.join(lines).encode('utf-8')
+
+    def test_stitched_hls_renders_discontinuity_start_offset_and_serves_parts(self):
+        from types import SimpleNamespace
+        from flask import Flask
+        import dash_proxy as dp
+
+        app = Flask(__name__)
+        app.register_blueprint(dp.dash_proxy)
+        client = app.test_client()
+
+        mpds = {
+            'http://cdn.test/prev/manifest.mpd': self._make_mpd(1000, 6, dur=10),   # 60s -> tail 20s = 2 segs
+            'http://cdn.test/main/manifest.mpd': self._make_mpd(2000, 4, dur=10),   # 40s
+            'http://cdn.test/next/manifest.mpd': self._make_mpd(3000, 6, dur=10),   # 60s -> head 15s = 2 segs
+        }
+
+        class FakeResp:
+            def __init__(self, url, content, status_code=200):
+                self.url = url
+                self.content = content
+                self.status_code = status_code
+                self.headers = {'Content-Type': 'application/octet-stream'}
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise dp.requests.HTTPError(f'{self.status_code}')
+            def iter_content(self, chunk_size=65536):
+                yield self.content
+            def close(self):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        class FakeSession:
+            def __init__(self):
+                self.cookies = dp.requests.cookies.RequestsCookieJar()
+            def get(self, url, **kwargs):
+                if url in mpds:
+                    return FakeResp(url, mpds[url])
+                if url.endswith('init.mp4'):
+                    return FakeResp(url, b'INIT-' + url.encode())
+                if url.endswith('.m4s'):
+                    return FakeResp(url, b'SEG-' + url.encode())
+                return FakeResp(url, b'', 404)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        def make_info(name):
+            return SimpleNamespace(url=f'http://cdn.test/{name}/manifest.mpd', manifest_type='mpd', user_agent='UA', live=False)
+
+        with patch.object(dp, '_CDNSession', FakeSession):
+            with app.test_request_context('/movie/u/p/1.m3u8'):
+                master_resp = dp.proxy_hls_stitched_master([
+                    ('prev', lambda: make_info('prev'), 'tail', 20),
+                    ('main', lambda: make_info('main'), 'full', 0),
+                    ('next', lambda: make_info('next'), 'head', 15),
+                ], 'http://proxy.test', 'test-stitch-1')
+            self.assertEqual(master_resp.status_code, 200)
+            master_txt = master_resp.get_data(as_text=True)
+            self.assertIn('/hls/', master_txt)
+            sid = master_txt.split('/hls/')[1].split('/')[0]
+
+            media = client.get(f'/hls/{sid}/video/0.m3u8')
+            self.assertEqual(media.status_code, 200)
+            mtxt = media.get_data(as_text=True)
+            self.assertIn('#EXT-X-PLAYLIST-TYPE:VOD', mtxt)
+            self.assertIn('#EXT-X-START:TIME-OFFSET=20.000,PRECISE=YES', mtxt)
+            self.assertEqual(mtxt.count('#EXT-X-DISCONTINUITY'), 2)
+            self.assertIn('p0/0/init.mp4', mtxt)
+            self.assertIn('p1/0/init.mp4', mtxt)
+            self.assertIn('p2/0/init.mp4', mtxt)
+            self.assertIn('p0/0/1040.m4s', mtxt)
+            self.assertIn('p1/0/2000.m4s', mtxt)
+            self.assertIn('p2/0/3000.m4s', mtxt)
+
+            seg = client.get(f'/hls/{sid}/video/p1/0/2000.m4s')
+            self.assertEqual(seg.status_code, 200)
+            self.assertEqual(seg.data, b'SEG-http://cdn.test/main/2000.m4s')
+
+            # Failed prev/next parts must be skipped silently without breaking main
+            with app.test_request_context('/movie/u/p/2.m3u8'):
+                def broken():
+                    raise dp.requests.ConnectionError('boom')
+                master2 = dp.proxy_hls_stitched_master([
+                    ('prev', broken, 'tail', 20),
+                    ('main', lambda: make_info('main'), 'full', 0),
+                    ('next', broken, 'head', 15),
+                ], 'http://proxy.test', 'test-stitch-2')
+            sid2 = master2.get_data(as_text=True).split('/hls/')[1].split('/')[0]
+            mtxt2 = client.get(f'/hls/{sid2}/video/0.m3u8').get_data(as_text=True)
+            self.assertNotIn('#EXT-X-DISCONTINUITY', mtxt2)
+            self.assertNotIn('#EXT-X-START:', mtxt2)
+            self.assertIn('p0/0/2000.m4s', mtxt2)

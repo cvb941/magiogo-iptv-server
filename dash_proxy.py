@@ -832,13 +832,53 @@ def _render_hls_master(tracks, public_url, sid):
     return ('\n'.join(lines) + '\n').encode('utf-8')
 
 
-def _render_hls_media(track, is_dynamic, started_dynamic, media_sequence=0, live=False):
-    """Render a media playlist.
+def _slice_hls_tracks(tracks, mode, seconds):
+    """Slice video/audio track segments to ``tail`` or ``head`` seconds while keeping A/V aligned."""
+    if mode == 'full' or seconds <= 0:
+        return tracks
+    video_tracks = tracks.get('video') or []
+    if not video_tracks or not video_tracks[0].get('segments'):
+        return tracks
+    v_track = video_tracks[0]
+    v_ts = v_track['timescale']
+    v_segs = v_track['segments']
+    if mode == 'tail':
+        end_sec = max((start / v_ts) + dur for dur, _, start in v_segs)
+        cutoff = end_sec - seconds
+        keep = lambda dur, start, ts: (start / ts) + dur > cutoff
+    elif mode == 'head':
+        start_sec = v_segs[0][2] / v_ts
+        limit = start_sec + seconds
+        keep = lambda dur, start, ts: (start / ts) < limit
+    else:
+        return tracks
+
+    sliced = {}
+    for kind, items in tracks.items():
+        sliced_items = []
+        for track in items:
+            ts = track['timescale']
+            segs = [seg for seg in track['segments'] if keep(seg[0], seg[2], ts)]
+            if segs:
+                tcopy = dict(track)
+                tcopy['segments'] = segs
+                sliced_items.append(tcopy)
+        sliced[kind] = sliced_items
+    return sliced
+
+
+def _render_hls_media(track, is_dynamic, started_dynamic, media_sequence=0, live=False, start_offset=0.0):
+    """Render a media playlist (single track or multi-part stitched VOD with discontinuities).
 
     Start-over grows from the programme start, so it is an EVENT playlist that starts at 00:00.
     Live drops old segments as its window slides, which EVENT forbids, so it gets no type.
     """
-    max_dur = max((d for d, _, _ in track['segments']), default=10.0)
+    parts = track.get('parts')
+    if parts is not None:
+        all_durs = [d for part in parts for d, _, _ in part['segments']]
+    else:
+        all_durs = [d for d, _, _ in track['segments']]
+    max_dur = max(all_durs, default=10.0)
     lines = [
         '#EXTM3U',
         '#EXT-X-VERSION:7',
@@ -849,10 +889,23 @@ def _render_hls_media(track, is_dynamic, started_dynamic, media_sequence=0, live
         lines.append(f'#EXT-X-PLAYLIST-TYPE:{"EVENT" if started_dynamic else "VOD"}')
         if started_dynamic:
             lines.append('#EXT-X-START:TIME-OFFSET=0.0')
-    lines.append(f'#EXT-X-MAP:URI="{track["init"]}"')
-    for dur, url, _ in track['segments']:
-        lines.append(f'#EXTINF:{dur:.6f},')
-        lines.append(url)
+        elif start_offset > 0:
+            lines.append(f'#EXT-X-START:TIME-OFFSET={start_offset:.3f},PRECISE=YES')
+    if parts is not None:
+        for idx, part in enumerate(parts):
+            if not part['segments']:
+                continue
+            if idx > 0:
+                lines.append('#EXT-X-DISCONTINUITY')
+            lines.append(f'#EXT-X-MAP:URI="{part["init"]}"')
+            for dur, url, _ in part['segments']:
+                lines.append(f'#EXTINF:{dur:.6f},')
+                lines.append(url)
+    else:
+        lines.append(f'#EXT-X-MAP:URI="{track["init"]}"')
+        for dur, url, _ in track['segments']:
+            lines.append(f'#EXTINF:{dur:.6f},')
+            lines.append(url)
     if not is_dynamic:
         lines.append('#EXT-X-ENDLIST')
     return ('\n'.join(lines) + '\n').encode('utf-8')
@@ -978,6 +1031,139 @@ def _hls_master(stream_info, public_url, key):
     return _hls_playlist_response(_render_hls_master(tracks, public_url, sid))
 
 
+def proxy_hls_stitched_master(parts_spec, public_url, channel_id=None):
+    """Serve a static HLS VOD playlist stitching optional prev/next programme slices around main."""
+    key = (f'hls:{channel_id}', public_url) if channel_id is not None else None
+    with SEGMENT_SESSIONS_LOCK:
+        lock = CHANNEL_LOCKS.setdefault(key, threading.Lock()) if key is not None else threading.Lock()
+    with lock:
+        return _hls_stitched_master(parts_spec, public_url, key)
+
+
+def _hls_stitched_master(parts_spec, public_url, key):
+    now = time.monotonic()
+    with SEGMENT_SESSIONS_LOCK:
+        sid = CHANNEL_SESSIONS.get(key) if key is not None else None
+        cached = SEGMENT_SESSIONS.get(sid) if sid else None
+        if cached and (cached['expires'] <= now or 'hls' not in cached or sid not in HLS_CACHE):
+            cached = None
+        if cached:
+            cached['expires'] = now + SEGMENT_SESSION_TTL_SECONDS
+            return _hls_playlist_response(_render_hls_master(HLS_CACHE[sid]['tracks'], public_url, sid))
+
+    sid = uuid.uuid4().hex
+    loaded_parts = []
+    main_meta = None
+    all_origins = []
+    start_offset = 0.0
+
+    for role, factory, slice_mode, slice_seconds in parts_spec:
+        try:
+            info = factory() if callable(factory) else factory
+            if info.manifest_type != 'mpd':
+                if role == 'main':
+                    return redirect(info.url, code=303)
+                continue
+            part_origins = []
+            part_hls = {'t0': None, 'live': False, 'public_url': public_url}
+            tracks, _, t0, cookies, manifest_url = _load_hls(
+                sid, info.url, info.user_agent, {}, part_origins, part_hls,
+            )
+            tracks = _slice_hls_tracks(tracks, slice_mode, slice_seconds)
+            if not tracks.get('video') or not tracks['video'][0].get('segments'):
+                if role == 'main':
+                    raise ValueError('No video segments in main manifest')
+                continue
+        except (requests.RequestException, ET.ParseError, ValueError) as error:
+            _record('cdn_errors', error_type=type(error).__name__)
+            if role == 'main':
+                current_app.logger.warning('Stitched HLS main fetch failed: %s', type(error).__name__)
+                abort(502)
+            current_app.logger.debug('Stitched HLS %s part skipped: %s', role, type(error).__name__)
+            continue
+
+        for origin in part_origins:
+            if origin not in all_origins:
+                all_origins.append(origin)
+        part_idx = len(loaded_parts)
+        if role == 'prev':
+            start_offset = sum(d for d, _, _ in tracks['video'][0]['segments'])
+        meta = {
+            'role': role,
+            'manifest_url': manifest_url,
+            'user_agent': info.user_agent,
+            'cookies': cookies,
+            'origins': part_origins,
+            't0': t0,
+            'tracks': tracks,
+        }
+        loaded_parts.append(meta)
+        if role == 'main':
+            main_meta = (part_idx, meta)
+
+    if main_meta is None:
+        abort(502)
+
+    main_idx, main_part = main_meta
+    stitched_tracks = {'video': [], 'audio': []}
+    for kind in ('video', 'audio'):
+        main_items = main_part['tracks'].get(kind, [])
+        for track_idx, main_track in enumerate(main_items):
+            parts_list = []
+            for p_idx, p_meta in enumerate(loaded_parts):
+                p_items = p_meta['tracks'].get(kind, [])
+                if not p_items:
+                    continue
+                if kind == 'audio' and main_track.get('lang'):
+                    src = next((t for t in p_items if t.get('lang') == main_track['lang']), None)
+                    if src is None:
+                        continue
+                    src_idx = p_items.index(src)
+                else:
+                    src_idx = track_idx if track_idx < len(p_items) else 0
+                    src = p_items[src_idx]
+                parts_list.append({
+                    'init': f'p{p_idx}/{src_idx}/init.mp4',
+                    'segments': [
+                        (dur, f'p{p_idx}/{src_idx}/{start}.m4s', start)
+                        for dur, _, start in src['segments']
+                    ],
+                })
+            if not parts_list:
+                continue
+            combined = {
+                'bandwidth': main_track['bandwidth'],
+                'codecs': main_track['codecs'],
+                'width': main_track['width'],
+                'height': main_track['height'],
+                'lang': main_track['lang'],
+                'name': main_track['name'],
+                'parts': parts_list,
+                'segments': [],
+            }
+            stitched_tracks[kind].append(combined)
+
+    hls = {'t0': main_part['t0'], 'live': False, 'started_dynamic': False, 'public_url': public_url}
+    now = time.monotonic()
+    with SEGMENT_SESSIONS_LOCK:
+        _drop_expired_sessions(now)
+        SEGMENT_SESSIONS[sid] = {
+            'origins': all_origins, 'cookies': main_part['cookies'], 'user_agent': main_part['user_agent'],
+            'expires': now + SEGMENT_SESSION_TTL_SECONDS,
+            'manifest_url': main_part['manifest_url'], 'manifest': b'', 'manifest_time': now,
+            'live_windows': {}, 'live': False, 'hls': hls,
+        }
+        HLS_CACHE[sid] = {
+            'tracks': stitched_tracks, 'parts': loaded_parts, 'is_dynamic': False, 'stitched': True,
+            'start_offset': start_offset, 'time': now, 'sequences': {}, 'timescales': {}, 'rendered': {},
+        }
+        if key is not None:
+            CHANNEL_SESSIONS[key] = sid
+    _record('sessions_created')
+    _persist_sessions(force=True)
+    return _hls_playlist_response(_render_hls_master(stitched_tracks, public_url, sid))
+
+
 def _acquire_hls_lock(sid):
     now = time.monotonic()
     with SEGMENT_SESSIONS_LOCK:
@@ -997,9 +1183,10 @@ def _get_hls_entry_locked(sid, refresh_if_stale=False):
             return None, None, None, Response(status=404)
         hls = dict(session_info['hls'])
         hls_entry = HLS_CACHE.get(sid)
-        stale = hls_entry is None or (
+        stale = (hls_entry is None or (
             refresh_if_stale and hls_entry['is_dynamic']
-            and time.monotonic() - hls_entry['time'] >= HLS_REFRESH_SECONDS)
+            and not hls_entry.get('stitched')
+            and time.monotonic() - hls_entry['time'] >= HLS_REFRESH_SECONDS))
         if stale:
             url, user_agent = session_info['manifest_url'], session_info['user_agent']
             cookies, origins = session_info['cookies'], list(session_info['origins'])
@@ -1050,7 +1237,7 @@ def hls_media_playlist(sid, kind, track_idx):
         if entry_bytes is None:
             media_sequence = hls_entry['sequences'].get(cache_key, (0,))[0]
             body = _render_hls_media(tracks_list[track_idx], hls_entry['is_dynamic'], hls['started_dynamic'],
-                                     media_sequence, hls['live'])
+                                     media_sequence, hls['live'], hls_entry.get('start_offset', 0.0))
             entry_bytes = {'raw': body, 'gzip': None}
             rendered_cache[cache_key] = entry_bytes
         if _accepts_gzip():
@@ -1101,4 +1288,50 @@ def hls_segment(sid, kind, track_idx, start=None):
     return _proxy_upstream_segment(
         sid, session_info, target_url,
         hls_kind=kind, hls_init=hls_init, hls_t0=hls_t0, hls_timescale=hls_timescale,
+    )
+
+
+@dash_proxy.route('/hls/<sid>/<kind>/p<int:part_idx>/<int:track_idx>/init.mp4', methods=['GET', 'HEAD', 'OPTIONS'])
+@dash_proxy.route('/hls/<sid>/<kind>/p<int:part_idx>/<int:track_idx>/<int:start>.m4s', methods=['GET', 'HEAD', 'OPTIONS'])
+def hls_stitched_segment(sid, kind, part_idx, track_idx, start=None):
+    if request.method == 'OPTIONS':
+        return Response(status=204)
+    if kind not in ('video', 'audio'):
+        return Response(status=404)
+
+    lock, error_resp = _acquire_hls_lock(sid)
+    if error_resp is not None:
+        return error_resp
+
+    with SEGMENT_SESSIONS_LOCK:
+        session_info = SEGMENT_SESSIONS.get(sid)
+        hls_entry = HLS_CACHE.get(sid)
+    if session_info is None or hls_entry is None or 'parts' not in hls_entry:
+        return Response(status=410)
+    parts = hls_entry['parts']
+    if part_idx < 0 or part_idx >= len(parts):
+        return Response(status=404)
+    part_meta = parts[part_idx]
+    tracks_list = part_meta['tracks'].get(kind, [])
+    if track_idx < 0 or track_idx >= len(tracks_list):
+        return Response(status=404)
+    track = tracks_list[track_idx]
+    if start is None:
+        target_url = track['init_url']
+        hls_init = True
+        hls_t0 = None
+    else:
+        target_url = track['media_url_template'].replace('$Time$', str(start))
+        hls_init = False
+        t0 = part_meta.get('t0')
+        hls_t0 = Decimal(repr(t0)) if t0 else None
+    part_session = {
+        'user_agent': part_meta['user_agent'],
+        'cookies': part_meta['cookies'],
+        'origins': part_meta['origins'],
+    }
+    return _proxy_upstream_segment(
+        sid, part_session, target_url,
+        hls_kind=f'p{part_idx}:{kind}:{track_idx}', hls_init=hls_init,
+        hls_t0=hls_t0, hls_timescale=track['timescale'],
     )
