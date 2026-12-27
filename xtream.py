@@ -448,14 +448,19 @@ def init_xtream(app, magio, storage_dir, context):
     @api.route('/live/<username>/<password>/<int:channel_id>.mpd')
     # AIOStreams only offers m3u8/ts for Xtream live; answer .ts with the DASH manifest, as for catch-up.
     @api.route('/live/<username>/<password>/<int:channel_id>.ts')
-    def live(username, password, channel_id):
+    @api.route('/live/<username>/<password>/<int:channel_id>.m3u8', defaults={'hls': True}, methods=['GET', 'HEAD', 'OPTIONS'])
+    def live(username, password, channel_id, hls=False):
+        if request.method == 'OPTIONS':
+            from dash_proxy import apply_cors_headers
+            return apply_cors_headers(Response(status=204))
         service.channel(channel_id)
-        return proxy_manifest(lambda: magio.channel_stream_info(str(channel_id)), public_url(), str(channel_id))
+        proxy_fn = proxy_hls_master if hls else proxy_manifest
+        return proxy_fn(lambda: magio.channel_stream_info(str(channel_id)), public_url(), str(channel_id))
 
     @api.route('/live/<username>/<password>/<int:channel_id>.<extension>')
     @api.route('/timeshift/<username>/<password>/<duration>/<start>/<int:channel_id>.<extension>')
     def unsupported_output(username, password, channel_id, extension, duration=None, start=None):
-        return {'error': 'unsupported_output', 'supported': ['mpd']}, 415
+        return {'error': 'unsupported_output', 'supported': ['mpd', 'm3u8']}, 415
 
     @api.route('/streaming/timeshift.php')
     @api.route('/timeshift/<username>/<password>/<duration>/<start>/<int:channel_id>')
@@ -542,8 +547,9 @@ def init_xtream(app, magio, storage_dir, context):
 
     @api.route('/get.php')
     def playlist():
-        if request.args.get('output', 'mpd') != 'mpd':
-            return {'error': 'unsupported_output', 'supported': ['mpd']}, 400
+        output = request.args.get('output', 'mpd')
+        if output not in ('mpd', 'm3u8'):
+            return {'error': 'unsupported_output', 'supported': ['mpd', 'm3u8']}, 400
         username, password = (quote(os.environ[key], safe='') for key in ('XTREAM_USERNAME', 'XTREAM_PASSWORD'))
         epg = public_url() + '/xmltv.php?' + urlencode({'username': os.environ['XTREAM_USERNAME'], 'password': os.environ['XTREAM_PASSWORD']})
         lines = [f'#EXTM3U x-tvg-url="{epg}"']
@@ -552,7 +558,7 @@ def init_xtream(app, magio, storage_dir, context):
             logo = c['logo'].replace('"', '%22').replace('\r', '').replace('\n', '')
             group = c['category'].replace('"', "'").replace('\r', '').replace('\n', '')
             lines.extend([f'#EXTINF:-1 tvg-id="{c["id"]}" tvg-logo="{logo}" group-title="{group}",{name}',
-                          f'{public_url()}/live/{username}/{password}/{c["id"]}.mpd'])
+                          f'{public_url()}/live/{username}/{password}/{c["id"]}.{output}'])
         return Response('\n'.join(lines) + '\n', mimetype='application/x-mpegURL')
 
     app.register_blueprint(api)

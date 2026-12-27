@@ -23,7 +23,7 @@ class Diagnostics:
             'api_requests', 'api_errors', 'api_rate_limits', 'cdn_requests', 'cdn_errors',
             'auth_successes', 'auth_failures', 'guide_successes', 'guide_failures',
             'sessions_restored', 'sessions_created', 'session_cache_hits',
-            'manifest_cache_hits', 'sessions_invalidated', 'cache_errors',
+            'manifest_cache_hits', 'segment_cache_hits', 'sessions_invalidated', 'cache_errors',
         ), 0)
         self._last = {}
         self._running = set()

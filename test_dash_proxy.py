@@ -1210,3 +1210,256 @@ class StitchedHlsTests(unittest.TestCase):
                 _, playlists = self._stitch({'prev': prev, 'main': ['slk', 'eng'], 'next': ['slk']})
                 shapes = {(p.count('#EXTINF'), p.count('#EXT-X-DISCONTINUITY')) for p in playlists.values()}
                 self.assertEqual(shapes, {(10, 2) if prev else (8, 1)})
+
+
+class HlsImprovementsTests(unittest.TestCase):
+    def _app_client(self):
+        from flask import Flask
+        import dash_proxy as dp
+        app = Flask(__name__)
+        app.register_blueprint(dp.dash_proxy)
+        dp.SEGMENT_CACHE.clear()
+        return app, app.test_client(), dp
+
+    def test_cdn_segment_retries_once_on_transient_error(self):
+        app, client, dp = self._app_client()
+        calls = []
+
+        class OkResp:
+            status_code = 200
+            headers = {'Content-Type': 'video/mp4'}
+            content = b'OK-DATA'
+            def iter_content(self, chunk_size=65536):
+                yield b'OK-DATA'
+            def close(self):
+                pass
+
+        class FailThenOkSession:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def get(self, url, **kwargs):
+                calls.append(url)
+                if len(calls) == 1:
+                    raise dp.requests.ConnectionError('reset')
+                return OkResp()
+
+        sess = {'user_agent': 'UA', 'cookies': dp.requests.cookies.RequestsCookieJar(), 'origins': []}
+        with patch.object(dp, '_CDNSession', FailThenOkSession), patch.object(dp.time, 'sleep'):
+            with app.test_request_context('/segproxy/s1/0/seg.m4s'):
+                resp = dp._proxy_upstream_segment('s1', sess, 'http://cdn.test/retry.m4s')
+                body = b''.join(resp.response)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(body, b'OK-DATA')
+        self.assertEqual(len(calls), 2)
+
+        # Also verify HTTP 503 retries once
+        calls.clear()
+        class Bad503Resp:
+            status_code = 503
+            headers = {}
+            def close(self):
+                pass
+        class S503ThenOkSession:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def get(self, url, **kwargs):
+                calls.append(url)
+                return Bad503Resp() if len(calls) == 1 else OkResp()
+
+        dp.SEGMENT_CACHE.clear()
+        with patch.object(dp, '_CDNSession', S503ThenOkSession), patch.object(dp.time, 'sleep'):
+            with app.test_request_context('/segproxy/s1/0/seg2.m4s'):
+                resp = dp._proxy_upstream_segment('s1', sess, 'http://cdn.test/retry503.m4s')
+                body = b''.join(resp.response)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(body, b'OK-DATA')
+        self.assertEqual(len(calls), 2)
+
+    def test_hls_master_exposes_all_video_renditions_for_abr(self):
+        from types import SimpleNamespace
+        app, client, dp = self._app_client()
+        mpd = b"""<?xml version="1.0"?>
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="vlow" bandwidth="1200000" width="960" height="540" codecs="avc1.4d401f">
+                <SegmentTemplate timescale="1" initialization="$RepresentationID$-init.mp4" media="$RepresentationID$-$Time$.m4s">
+                  <SegmentTimeline><S t="0" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+              <Representation id="vhigh" bandwidth="5000000" width="1920" height="1080" codecs="avc1.640028">
+                <SegmentTemplate timescale="1" initialization="$RepresentationID$-init.mp4" media="$RepresentationID$-$Time$.m4s">
+                  <SegmentTimeline><S t="0" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+              <Representation id="vmid" bandwidth="2800000" width="1280" height="720" codecs="avc1.4d401f">
+                <SegmentTemplate timescale="1" initialization="$RepresentationID$-init.mp4" media="$RepresentationID$-$Time$.m4s">
+                  <SegmentTimeline><S t="0" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"""
+
+        class FakeResp:
+            url = 'http://cdn.test/abr/manifest.mpd'
+            content = mpd
+            def raise_for_status(self):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        class FakeSession:
+            def __init__(self):
+                self.cookies = dp.requests.cookies.RequestsCookieJar()
+            def get(self, url, **kwargs):
+                return FakeResp()
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        info = SimpleNamespace(url='http://cdn.test/abr/manifest.mpd', manifest_type='mpd', user_agent='UA', live=False)
+        with patch.object(dp, '_CDNSession', FakeSession):
+            with app.test_request_context('/movie/u/p/1.m3u8'):
+                master = dp.proxy_hls_master(info, 'http://proxy.test', 'abr-chan-1')
+        mtxt = master.get_data(as_text=True)
+        self.assertEqual(mtxt.count('#EXT-X-STREAM-INF:'), 3)
+        self.assertLess(mtxt.index('BANDWIDTH=5000000'), mtxt.index('BANDWIDTH=2800000'))
+        self.assertLess(mtxt.index('BANDWIDTH=2800000'), mtxt.index('BANDWIDTH=1200000'))
+        sid = mtxt.split('/hls/')[1].split('/')[0]
+        self.assertEqual(client.get(f'/hls/{sid}/video/0.m3u8').status_code, 200)
+        self.assertEqual(client.get(f'/hls/{sid}/video/1.m3u8').status_code, 200)
+        self.assertEqual(client.get(f'/hls/{sid}/video/2.m3u8').status_code, 200)
+
+    def test_segment_lru_cache_serves_hits_and_evicts_lru(self):
+        app, client, dp = self._app_client()
+        calls = []
+
+        class OkResp:
+            status_code = 200
+            headers = {'Content-Type': 'video/mp4'}
+            def __init__(self, payload):
+                self.content = payload
+            def iter_content(self, chunk_size=65536):
+                yield self.content
+            def close(self):
+                pass
+
+        class CountingSession:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def get(self, url, **kwargs):
+                calls.append((url, kwargs.get('headers', {}).get('Range')))
+                return OkResp(b'SEG:' + url.encode())
+
+        sess = {'user_agent': 'UA', 'cookies': dp.requests.cookies.RequestsCookieJar(), 'origins': []}
+        with patch.object(dp, '_CDNSession', CountingSession):
+            with app.test_request_context('/segproxy/s1/0/a.m4s'):
+                r1 = b''.join(dp._proxy_upstream_segment('s1', sess, 'http://cdn.test/a.m4s').response)
+            with app.test_request_context('/segproxy/s1/0/a.m4s'):
+                r2 = b''.join(dp._proxy_upstream_segment('s1', sess, 'http://cdn.test/a.m4s').response)
+            # Range request must bypass cache
+            with app.test_request_context('/segproxy/s1/0/a.m4s', headers={'Range': 'bytes=0-3'}):
+                b''.join(dp._proxy_upstream_segment('s1', sess, 'http://cdn.test/a.m4s').response)
+
+        self.assertEqual(r1, r2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1], None)
+        self.assertEqual(calls[1][1], 'bytes=0-3')
+
+        # Test LRU eviction
+        tiny = dp._SegmentCache(max_mb=1)
+        tiny.max_bytes = 10
+        tiny.put('k1', b'12345', {}, 60)
+        tiny.put('k2', b'67890', {}, 60)
+        # Touch k1 so k2 becomes LRU
+        self.assertIsNotNone(tiny.get('k1'))
+        tiny.put('k3', b'abcde', {}, 60)
+        self.assertIsNotNone(tiny.get('k1'))
+        self.assertIsNone(tiny.get('k2'))
+        self.assertIsNotNone(tiny.get('k3'))
+
+    def test_hls_subtitles_adaptation_set_exported_in_master_and_media(self):
+        from types import SimpleNamespace
+        app, client, dp = self._app_client()
+        mpd = b"""<?xml version="1.0"?>
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="v1" bandwidth="2000000" width="1280" height="720" codecs="avc1.4d401f">
+                <SegmentTemplate timescale="1" initialization="v-init.mp4" media="v-$Time$.m4s">
+                  <SegmentTimeline><S t="100000" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="text" mimeType="text/vtt" lang="slk">
+              <Representation id="sub1" bandwidth="1000">
+                <SegmentTemplate timescale="1" media="sub-$Time$.vtt">
+                  <SegmentTimeline><S t="100000" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"""
+
+        class FakeResp:
+            def __init__(self, url, content):
+                self.url = url
+                self.content = content
+                self.status_code = 200
+                self.headers = {'Content-Type': 'text/vtt'}
+            def raise_for_status(self):
+                pass
+            def iter_content(self, chunk_size=65536):
+                yield self.content
+            def close(self):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        class FakeSession:
+            def __init__(self):
+                self.cookies = dp.requests.cookies.RequestsCookieJar()
+            def get(self, url, **kwargs):
+                if url.endswith('manifest.mpd'):
+                    return FakeResp(url, mpd)
+                if url.endswith('.vtt'):
+                    return FakeResp(url, b'WEBVTT\n\n00:00.000 --> 00:02.000\nAhoj\n')
+                return FakeResp(url, b'INIT')
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        info = SimpleNamespace(url='http://cdn.test/sub/manifest.mpd', manifest_type='mpd', user_agent='UA', live=False)
+        with patch.object(dp, '_CDNSession', FakeSession):
+            with app.test_request_context('/movie/u/p/1.m3u8'):
+                master = dp.proxy_hls_master(info, 'http://proxy.test', 'sub-chan-1')
+            mtxt = master.get_data(as_text=True)
+            self.assertIn('#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Slovak",LANGUAGE="slk"', mtxt)
+            self.assertIn('SUBTITLES="subs"', mtxt)
+            sid = mtxt.split('/hls/')[1].split('/')[0]
+
+            sub_pl = client.get(f'/hls/{sid}/subtitles/0.m3u8')
+            self.assertEqual(sub_pl.status_code, 200)
+            stxt = sub_pl.get_data(as_text=True)
+            self.assertNotIn('#EXT-X-MAP', stxt)
+            self.assertIn('0/100000.m4s', stxt)
+
+            # init.mp4 for init-less WebVTT track must return 404
+            self.assertEqual(client.get(f'/hls/{sid}/subtitles/0/init.mp4').status_code, 404)
+
+            seg = client.get(f'/hls/{sid}/subtitles/0/100000.m4s')
+            self.assertEqual(seg.status_code, 200)
+            self.assertIn(b'WEBVTT', seg.data)
