@@ -564,6 +564,35 @@ class MagioGo(IPTVClient):
             programmes.append(self._scheduled_programme(airing, now))
         return sorted(programmes, key=lambda p: p.start_time)
 
+    def archive_movies(self, channel_archive_days):
+        """Return finished archive movies from cached guide days without calling Magio."""
+        if not channel_archive_days:
+            return []
+        now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+        now_ms = now.replace(tzinfo=datetime.UTC).timestamp() * 1000
+        with self._guide_lock:
+            all_airings = [a for cached in self._epg_days.values() for a in cached[1]]
+        movies, seen = [], set()
+        for airing in all_airings:
+            cid = str((airing.get('channel') or {}).get('id') or '')
+            days = channel_archive_days.get(cid, 0)
+            if days <= 0 or airing.get('scheduleId') is None:
+                continue
+            start_ms = airing.get('startTimeUTC', 0)
+            end_ms = airing.get('endTimeUTC', 0)
+            if not (now_ms - days * 86400 * 1000 < start_ms < end_ms <= now_ms):
+                continue
+            identity = (airing.get('scheduleId'), start_ms)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            programme = self._scheduled_programme(airing, now)
+            if programme.metadata.get('media_type') != 'movie':
+                continue
+            programme.metadata['channel_id'] = cid
+            movies.append(programme)
+        return sorted(movies, key=lambda p: p.end_time, reverse=True)
+
     def channel_epg(self, channel_id, date_from, date_to):
         channel_id = str(channel_id)
         if not channel_id.isdecimal():
