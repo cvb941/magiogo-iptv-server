@@ -18,7 +18,7 @@ from flask import Blueprint, Response, current_app, request, send_file
 from werkzeug.exceptions import HTTPException, NotFound
 
 from client import IPTVException
-from dash_proxy import proxy_hls_master, proxy_manifest
+from dash_proxy import proxy_hls_master, proxy_hls_stitched_master, proxy_manifest
 from magiogo import ApiCooldownError, MagioGoException
 
 
@@ -27,6 +27,34 @@ UNCATEGORIZED = ('0', 'Magio GO')  # channels in no Magio category (or categorie
 
 def _archive_vod_enabled():
     return os.environ.get('MAGIO_XTREAM_ARCHIVE_VOD', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def _env_nonneg_int(name, default):
+    try:
+        return max(0, int(os.environ.get(name, str(default))))
+    except ValueError:
+        return default
+
+
+def _archive_vod_min_minutes():
+    return _env_nonneg_int('MAGIO_XTREAM_ARCHIVE_VOD_MIN_MINUTES', 8)
+
+
+def _archive_vod_preroll_seconds():
+    return _env_nonneg_int('MAGIO_XTREAM_ARCHIVE_VOD_PREROLL_SECONDS', 300)
+
+
+def _archive_vod_postroll_seconds():
+    return _env_nonneg_int('MAGIO_XTREAM_ARCHIVE_VOD_POSTROLL_SECONDS', 900)
+
+
+def _offpeak_score(start_dt):
+    hour = start_dt.hour
+    if hour >= 22 or hour < 6:
+        return 2
+    if 6 <= hour < 16:
+        return 1
+    return 0
 
 
 def _stable_vod_id(schedule_id, used_ids):
@@ -140,8 +168,9 @@ class Xtream:
             channels = self.channels()
             ch_map = {c['id']: c for c in channels if c['archive_days'] > 0}
             ch_days = {cid: c['archive_days'] for cid, c in ch_map.items()}
-            raw = self.magio.archive_movies(ch_days) if ch_days else []
-            items, by_id, seen_titles, used_ids = [], {}, set(), set()
+            min_secs = _archive_vod_min_minutes() * 60
+            raw = self.magio.archive_movies(ch_days, min_duration_seconds=min_secs) if ch_days else []
+            best_by_title = {}
             for p in raw:
                 cid = p.metadata.get('channel_id', '')
                 channel = ch_map.get(cid)
@@ -150,15 +179,26 @@ class Xtream:
                     continue
                 year = str(p.year) if p.year is not None else ''
                 dedup_key = (p.title.strip().lower(), year)
-                if dedup_key in seen_titles:
-                    continue
-                seen_titles.add(dedup_key)
+                end_ts = p.end_time.replace(tzinfo=dt.UTC).timestamp()
+                rank = (_offpeak_score(p.start_time), end_ts)
+                prev = best_by_title.get(dedup_key)
+                if prev is None or rank > prev[0]:
+                    best_by_title[dedup_key] = (rank, p, channel)
+
+            selected = sorted(best_by_title.values(), key=lambda x: x[1].end_time, reverse=True)
+            items, by_id, used_ids = [], {}, set()
+            for _, p, channel in selected:
+                cid = p.metadata.get('channel_id', '')
+                schedule_id = str(p.metadata['schedule_id'])
+                year = str(p.year) if p.year is not None else ''
                 start_ts = p.start_time.replace(tzinfo=dt.UTC).timestamp()
                 end_ts = p.end_time.replace(tzinfo=dt.UTC).timestamp()
                 stream_id = _stable_vod_id(schedule_id, used_ids)
                 entry = {
                     'stream_id': stream_id,
-                    'schedule_id': str(schedule_id),
+                    'schedule_id': schedule_id,
+                    'prev_schedule_id': p.metadata.get('prev_schedule_id'),
+                    'next_schedule_id': p.metadata.get('next_schedule_id'),
                     'channel_id': cid,
                     'channel_name': channel['name'],
                     'archive_days': channel['archive_days'],
@@ -467,9 +507,26 @@ def init_xtream(app, magio, storage_dir, context):
         entry = service.vod_movie(vod_id)
         if entry is None:
             return {'error': 'archive_unavailable'}, 404
-        proxy_fn = proxy_hls_master if hls else proxy_manifest
-        return proxy_fn(lambda: magio.programme_stream_info(entry['schedule_id']), public_url(),
-                        f"archive:{entry['channel_id']}:{entry['schedule_id']}")
+        if hls:
+            preroll = _archive_vod_preroll_seconds() if entry.get('prev_schedule_id') else 0
+            postroll = _archive_vod_postroll_seconds() if entry.get('next_schedule_id') else 0
+            if preroll > 0 or postroll > 0:
+                parts_spec = []
+                if preroll > 0:
+                    prev_sid = entry['prev_schedule_id']
+                    parts_spec.append(('prev', lambda s=prev_sid: magio.programme_stream_info(s), 'tail', preroll))
+                main_sid = entry['schedule_id']
+                parts_spec.append(('main', lambda s=main_sid: magio.programme_stream_info(s), 'full', 0))
+                if postroll > 0:
+                    next_sid = entry['next_schedule_id']
+                    parts_spec.append(('next', lambda s=next_sid: magio.programme_stream_info(s), 'head', postroll))
+                return proxy_hls_stitched_master(
+                    parts_spec, public_url(), f"archive-vod:{entry['channel_id']}:{main_sid}",
+                )
+            return proxy_hls_master(lambda: magio.programme_stream_info(entry['schedule_id']), public_url(),
+                                    f"archive:{entry['channel_id']}:{entry['schedule_id']}")
+        return proxy_manifest(lambda: magio.programme_stream_info(entry['schedule_id']), public_url(),
+                              f"archive:{entry['channel_id']}:{entry['schedule_id']}")
 
     @api.route('/movie/<username>/<password>/<int:vod_id>.<extension>')
     def unsupported_movie_output(username, password, vod_id, extension):

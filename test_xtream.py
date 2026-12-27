@@ -365,7 +365,8 @@ class XtreamTests(unittest.TestCase):
             self._make_airing('4099', 10000000005, 'Serial Ep', -240, 45, mscname='MSEPGC_Series', episode_id='3'),
         ])}
 
-        cats = self.api('get_vod_categories')
+        with patch('xtream._offpeak_score', return_value=0):
+            cats = self.api('get_vod_categories')
         self.assertEqual(cats.status_code, 200)
         self.assertEqual(cats.json, [{'category_id': '4146', 'category_name': 'Dvojka HD', 'parent_id': 0}])
 
@@ -425,6 +426,79 @@ class XtreamTests(unittest.TestCase):
         self.assertEqual(self.client.get('/movie/iptv/local-secret/123456.m3u8').status_code, 404)
         self.assertEqual(self.client.get(f'/movie/iptv/local-secret/{vod_id}.mkv').status_code, 415)
         self.assertEqual(self.client.get(f'/movie/iptv/wrong/{vod_id}.m3u8').status_code, 401)
+
+
+    def test_archive_movies_filters_series_id_and_short_spots_and_prefers_offpeak(self):
+        ch1 = Channel()
+        ch1.id, ch1.name, ch1.logo, ch1.archive_days = '4099', 'Jednotka HD', 'https://image.test/1.png', 7
+        self.magio.channels.return_value = [ch1]
+        base_day = self.now.replace(hour=12, minute=0, second=0, microsecond=0) - dt.timedelta(days=2)
+
+        def make_at(schedule_id, title, start_dt, dur_min, mscname='EPG_CATEGORIES_V2_ID.10',
+                    year='2022', series_id=None, episode_id=None):
+            end_dt = start_dt + dt.timedelta(minutes=dur_min)
+            return {
+                'channel': {'id': 4099},
+                'scheduleId': schedule_id,
+                'startTimeUTC': int(start_dt.timestamp() * 1000),
+                'endTimeUTC': int(end_dt.timestamp() * 1000),
+                'duration': dur_min * 60,
+                'program': {
+                    'programId': schedule_id,
+                    'title': title,
+                    'originalTitle': title,
+                    'episodeTitle': '',
+                    'description': '',
+                    'programValue': {
+                        'episodeId': episode_id,
+                        'seasonNumber': None,
+                        'creationYear': year,
+                        'seriesId': series_id,
+                    },
+                    'images': [],
+                    'programRole': {'directors': [], 'actors': []},
+                    'programCategory': {'mscname': mscname, 'subCategories': []},
+                },
+            }
+
+        today = base_day.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        night_start = base_day.replace(hour=23, minute=0) - dt.timedelta(days=1)
+        prime_start = base_day.replace(hour=19, minute=0)
+        self.magio._epg_days = {today: (time.monotonic(), [
+            # Series whose second airing is missing episodeId -> both must be excluded via seriesId
+            make_at(30001, 'Doktor z hor', base_day.replace(hour=10), 50, series_id='777', episode_id='5'),
+            make_at(30002, 'Doktor z hor', base_day.replace(hour=11), 50, series_id='777', episode_id=None),
+            # Short spot (6m) -> excluded; 10m special -> kept
+            make_at(30003, 'Informacie pre tipujucich', base_day.replace(hour=12), 6, mscname='EPG_CATEGORIES_V2_ID.10'),
+            make_at(30004, 'Kocur special', base_day.replace(hour=12, minute=10), 10, mscname='EPG_CATEGORIES_V2_ID.14', year='2012'),
+            # Same movie aired prime-time (newer) vs night (off-peak) -> must prefer night airing
+            make_at(30005, 'Night Pref Film', night_start, 90, mscname='MSEPGC_MV', year='2021', series_id='900'),
+            make_at(30006, 'Night Pref Film', prime_start, 90, mscname='MSEPGC_MV', year='2021', series_id='900'),
+            # Adjacent programmes around 30006 / 30005 for stitching
+            make_at(30007, 'Before Night', night_start - dt.timedelta(minutes=30), 30, mscname='EPG_CATEGORIES_V2_ID.31'),
+            make_at(30008, 'After Night', night_start + dt.timedelta(minutes=90), 30, mscname='EPG_CATEGORIES_V2_ID.31'),
+        ])}
+
+        movies = self.service.vod_movies()
+        titles = [m['title'] for m in movies]
+        self.assertIn('Kocur special', titles)
+        self.assertIn('Night Pref Film', titles)
+        self.assertNotIn('Doktor z hor', titles)
+        self.assertNotIn('Informacie pre tipujucich', titles)
+
+        chosen = next(m for m in movies if m['title'] == 'Night Pref Film')
+        self.assertEqual(chosen['schedule_id'], '30005')
+        self.assertEqual(chosen['prev_schedule_id'], '30007')
+        self.assertEqual(chosen['next_schedule_id'], '30008')
+
+        # When prev/next exist, .m3u8 route must use proxy_hls_stitched_master
+        with patch('xtream.proxy_hls_stitched_master', return_value=Response('#EXTM3U\n', mimetype='application/vnd.apple.mpegurl')) as smock:
+            resp = self.client.get(f"/movie/iptv/local-secret/{chosen['stream_id']}.m3u8")
+            self.assertEqual(resp.status_code, 200)
+            smock.assert_called_once()
+            parts_spec = smock.call_args.args[0]
+            self.assertEqual([p[0] for p in parts_spec], ['prev', 'main', 'next'])
+            self.assertEqual([p[2] for p in parts_spec], ['tail', 'full', 'head'])
 
 
 class ArchiveApiTests(unittest.TestCase):

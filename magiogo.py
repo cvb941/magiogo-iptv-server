@@ -564,14 +564,73 @@ class MagioGo(IPTVClient):
             programmes.append(self._scheduled_programme(airing, now))
         return sorted(programmes, key=lambda p: p.start_time)
 
-    def archive_movies(self, channel_archive_days):
-        """Return finished archive movies from cached guide days without calling Magio."""
+    def archive_movies(self, channel_archive_days, min_duration_seconds=480):
+        """Return finished archive movies from cached guide days without calling Magio.
+
+        Cross-checks ``seriesId`` across the whole guide so series/shows missing ``episodeId``
+        on an individual airing are excluded, filters out short spots, and attaches adjacent
+        ``prev_schedule_id`` / ``next_schedule_id`` values for HLS pre-roll/post-roll stitching.
+        """
         if not channel_archive_days:
             return []
         now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
         now_ms = now.replace(tzinfo=datetime.UTC).timestamp() * 1000
+        min_duration_ms = max(0, int(min_duration_seconds)) * 1000
         with self._guide_lock:
             all_airings = [a for cached in self._epg_days.values() for a in cached[1]]
+
+        series_ids = set()
+        series_titles = {}
+        by_channel = {}
+        seen_sched = set()
+
+        for airing in all_airings:
+            pi = airing.get('program') or {}
+            pv = pi.get('programValue') or {}
+            mscname = (pi.get('programCategory') or {}).get('mscname') or ''
+            raw_series_id = pv.get('seriesId')
+            if raw_series_id is not None:
+                sid_key = str(raw_series_id)
+                if (pv.get('episodeId') is not None
+                        or pv.get('seasonNumber') is not None
+                        or mscname in ('MSEPGC_Series', 'EPG_CATEGORIES_V2_ID.1L')):
+                    series_ids.add(sid_key)
+                title_norm = (pi.get('title') or '').strip().lower()
+                if title_norm:
+                    series_titles.setdefault(sid_key, set()).add(title_norm)
+
+            cid = str((airing.get('channel') or {}).get('id') or '')
+            sched = airing.get('scheduleId')
+            if cid in channel_archive_days and sched is not None:
+                start_ms = airing.get('startTimeUTC', 0)
+                end_ms = airing.get('endTimeUTC', 0)
+                sched_key = (cid, str(sched), start_ms)
+                if sched_key not in seen_sched and start_ms < end_ms:
+                    seen_sched.add(sched_key)
+                    by_channel.setdefault(cid, []).append((start_ms, end_ms, str(sched)))
+
+        for sid_key, titles in series_titles.items():
+            if len(titles) >= 2:
+                series_ids.add(sid_key)
+
+        adj_by_sched = {}
+        for cid, entries in by_channel.items():
+            entries.sort(key=lambda e: e[0])
+            days = channel_archive_days.get(cid, 0)
+            oldest_ms = now_ms - days * 86400 * 1000
+            for i, (st_ms, en_ms, sid_str) in enumerate(entries):
+                prev_sid = None
+                next_sid = None
+                if i > 0:
+                    p_st, p_en, p_sid = entries[i - 1]
+                    if p_st > oldest_ms and abs(st_ms - p_en) <= 120_000 and p_sid != sid_str:
+                        prev_sid = p_sid
+                if i + 1 < len(entries):
+                    n_st, n_en, n_sid = entries[i + 1]
+                    if n_st < now_ms and abs(n_st - en_ms) <= 120_000 and n_sid != sid_str:
+                        next_sid = n_sid
+                adj_by_sched[(cid, sid_str, st_ms)] = (prev_sid, next_sid)
+
         movies, seen = [], set()
         for airing in all_airings:
             cid = str((airing.get('channel') or {}).get('id') or '')
@@ -582,6 +641,12 @@ class MagioGo(IPTVClient):
             end_ms = airing.get('endTimeUTC', 0)
             if not (now_ms - days * 86400 * 1000 < start_ms < end_ms <= now_ms):
                 continue
+            if end_ms - start_ms < min_duration_ms:
+                continue
+            pi = airing.get('program') or {}
+            pv = pi.get('programValue') or {}
+            if pv.get('seriesId') is not None and str(pv['seriesId']) in series_ids:
+                continue
             identity = (airing.get('scheduleId'), start_ms)
             if identity in seen:
                 continue
@@ -589,7 +654,11 @@ class MagioGo(IPTVClient):
             programme = self._scheduled_programme(airing, now)
             if programme.metadata.get('media_type') != 'movie':
                 continue
+            sid_str = str(airing['scheduleId'])
+            prev_sid, next_sid = adj_by_sched.get((cid, sid_str, start_ms), (None, None))
             programme.metadata['channel_id'] = cid
+            programme.metadata['prev_schedule_id'] = prev_sid
+            programme.metadata['next_schedule_id'] = next_sid
             movies.append(programme)
         return sorted(movies, key=lambda p: p.end_time, reverse=True)
 
