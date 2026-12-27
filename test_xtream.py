@@ -320,6 +320,113 @@ class XtreamTests(unittest.TestCase):
         self.assertEqual(self.client.get('/get.php', query_string=dict(self.query, output='ts')).status_code, 400)
 
 
+
+    def _make_airing(self, channel_id, schedule_id, title, start_offset_min, duration_min,
+                     mscname='MSEPGC_MV', year='2024', episode_id=None, poster='https://image.test/p_VERT.jpg',
+                     thumb='https://image.test/t.jpg', description='Popis filmu'):
+        start = self.now + dt.timedelta(minutes=start_offset_min)
+        end = start + dt.timedelta(minutes=duration_min)
+        return {
+            'channel': {'id': int(channel_id)},
+            'scheduleId': schedule_id,
+            'startTimeUTC': int(start.timestamp() * 1000),
+            'endTimeUTC': int(end.timestamp() * 1000),
+            'duration': duration_min * 60,
+            'program': {
+                'programId': schedule_id,
+                'title': title,
+                'originalTitle': title + ' Orig',
+                'episodeTitle': '',
+                'description': description,
+                'programValue': {
+                    'episodeId': episode_id,
+                    'seasonNumber': None,
+                    'creationYear': year,
+                    'seriesId': 's1' if episode_id is not None else None,
+                },
+                'images': [thumb, poster] if poster else [thumb],
+                'programRole': {'directors': [{'fullName': 'Reziser'}], 'actors': [{'fullName': 'Herec'}]},
+                'programCategory': {'mscname': mscname, 'subCategories': [{'desc': 'Drama'}]},
+            },
+        }
+
+    def test_archive_movies_exposed_as_xtream_vod(self):
+        ch1 = Channel()
+        ch1.id, ch1.name, ch1.logo, ch1.archive_days = '4099', 'Jednotka HD', 'https://image.test/1.png', 7
+        ch2 = Channel()
+        ch2.id, ch2.name, ch2.logo, ch2.archive_days = '4146', 'Dvojka HD', 'https://image.test/2.png', 7
+        self.magio.channels.return_value = [ch1, ch2]
+        today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        self.magio._epg_days = {today: (time.monotonic(), [
+            self._make_airing('4099', 10000000001, 'Dup Film', -300, 90, year='2022'),
+            self._make_airing('4146', 10000000002, 'Dup Film', -120, 90, year='2022'),
+            self._make_airing('4099', 10000000003, 'Live Film', -30, 90, year='2024'),
+            self._make_airing('4099', 10000000004, 'Old Film', -8 * 24 * 60, 90, year='2020'),
+            self._make_airing('4099', 10000000005, 'Serial Ep', -240, 45, mscname='MSEPGC_Series', episode_id='3'),
+        ])}
+
+        cats = self.api('get_vod_categories')
+        self.assertEqual(cats.status_code, 200)
+        self.assertEqual(cats.json, [{'category_id': '4146', 'category_name': 'Dvojka HD', 'parent_id': 0}])
+
+        streams = self.api('get_vod_streams')
+        self.assertEqual(streams.status_code, 200)
+        self.assertEqual(len(streams.json), 1)
+        item = streams.json[0]
+        self.assertEqual(item['name'], 'Dup Film (2022)')
+        self.assertEqual(item['category_id'], '4146')
+        self.assertEqual(item['container_extension'], 'm3u8')
+        self.assertTrue(0 < item['stream_id'] <= 0x7FFFFFFF)
+        self.assertEqual(self.api('get_vod_streams', category_id='4099').json, [])
+        self.assertEqual(len(self.api('get_vod_streams', category_id='4146').json), 1)
+
+        info = self.api('get_vod_info', vod_id=item['stream_id'])
+        self.assertEqual(info.status_code, 200)
+        self.assertEqual(info.json['info']['name'], 'Dup Film')
+        self.assertEqual(info.json['info']['o_name'], 'Dup Film Orig')
+        self.assertEqual(info.json['info']['director'], 'Reziser')
+        self.assertEqual(info.json['info']['cast'], 'Herec')
+        self.assertEqual(info.json['info']['genre'], 'Drama')
+        self.assertEqual(info.json['info']['releasedate'], '2022')
+        self.assertEqual(info.json['info']['duration'], '01:30:00')
+        self.assertEqual(info.json['movie_data']['container_extension'], 'm3u8')
+        self.assertEqual(self.api('get_vod_info', vod_id=999999).json, {})
+
+        with patch.dict(os.environ, MAGIO_XTREAM_ARCHIVE_VOD='0'):
+            self.assertEqual(self.api('get_vod_categories').json, [])
+            self.assertEqual(self.api('get_vod_streams').json, [])
+
+    def test_movie_vod_routes_proxy_hls_and_dash_and_reject_unknown(self):
+        today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        self.magio._epg_days = {today: (time.monotonic(), [
+            self._make_airing('4099', 20000000001, 'Test Movie', -180, 90, year='2023'),
+        ])}
+        self.magio.programme_stream_info = Mock(return_value='stream-info')
+        vod_id = self.api('get_vod_streams').json[0]['stream_id']
+
+        with patch('xtream.proxy_hls_master', return_value=Response('#EXTM3U\n', mimetype='application/vnd.apple.mpegurl')) as hls_mock:
+            resp = self.client.get(f'/movie/iptv/local-secret/{vod_id}.m3u8')
+            self.assertEqual(resp.status_code, 200)
+            hls_mock.assert_called_once()
+            factory, pub_url, session_key = hls_mock.call_args.args
+            self.assertEqual(session_key, 'archive:4099:20000000001')
+            self.assertEqual(factory(), 'stream-info')
+            self.magio.programme_stream_info.assert_called_once_with('20000000001')
+
+        opt = self.client.options(f'/movie/iptv/local-secret/{vod_id}.m3u8')
+        self.assertEqual(opt.status_code, 204)
+        self.assertIn('Access-Control-Allow-Origin', opt.headers)
+
+        with patch('xtream.proxy_manifest', return_value=Response('<MPD/>', mimetype='application/dash+xml')) as mpd_mock:
+            resp = self.client.get(f'/movie/iptv/local-secret/{vod_id}.mpd')
+            self.assertEqual(resp.status_code, 200)
+            mpd_mock.assert_called_once()
+
+        self.assertEqual(self.client.get('/movie/iptv/local-secret/123456.m3u8').status_code, 404)
+        self.assertEqual(self.client.get(f'/movie/iptv/local-secret/{vod_id}.mkv').status_code, 415)
+        self.assertEqual(self.client.get(f'/movie/iptv/wrong/{vod_id}.m3u8').status_code, 401)
+
+
 class ArchiveApiTests(unittest.TestCase):
     def test_content_classification_uses_provider_category_and_preserves_episode_identity(self):
         for category, title, series_id, expected, season in [
