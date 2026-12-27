@@ -844,6 +844,38 @@ class DashProxyTests(unittest.TestCase):
         self.assertEqual(seg_resp.status_code, 200)
         self.assertEqual(tfdt_of(seg_resp.get_data()), 0)
 
+    def test_hls_segments_do_not_wait_for_a_slow_manifest_refresh(self):
+        self.stream.live = False
+        self.hls_manifest(self.VIDEO_START, self.AUDIO_START)
+        path, _ = self.hls_playlist_with_path('video')
+        self.now += proxy.HLS_REFRESH_SECONDS
+        refreshing, release = threading.Event(), threading.Event()
+        load_hls = proxy._load_hls
+
+        def slow_load(*args):
+            refreshing.set()
+            release.wait(10)
+            return load_hls(*args)
+
+        def fetch(url):
+            with self.app.test_client() as client:
+                response = client.get(url)
+                return response.status_code, response.get_data()
+
+        with patch.object(proxy, '_load_hls', slow_load), ThreadPoolExecutor(3) as pool:
+            try:
+                playlist = pool.submit(fetch, path)
+                self.assertTrue(refreshing.wait(3))
+                init = pool.submit(fetch, urljoin(path, '0/init.mp4'))
+                segment = pool.submit(fetch, urljoin(path, f'0/{self.VIDEO_START}.m4s'))
+                self.assertEqual(init.result(timeout=3)[0], 200)
+                status, body = segment.result(timeout=3)
+                self.assertEqual((status, tfdt_of(body)), (200, 0))
+                self.assertFalse(playlist.done())
+            finally:
+                release.set()
+            self.assertEqual(playlist.result(timeout=3)[0], 200)
+
     def test_hls_segment_route_errors_and_cors_options(self):
         self.stream.live = False
         self.hls_manifest(self.VIDEO_START, self.AUDIO_START)

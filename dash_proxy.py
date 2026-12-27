@@ -1072,23 +1072,31 @@ def hls_segment(sid, kind, track_idx, start=None):
     if error_resp is not None:
         return error_resp
 
-    with lock:
-        session_info, hls, hls_entry, error_resp = _get_hls_entry_locked(sid, refresh_if_stale=False)
+    # A playlist refresh holds the session lock while it waits for the CDN, so segments use the
+    # cached tracks without it. Only a cold cache (after a restart) has to load the manifest.
+    with SEGMENT_SESSIONS_LOCK:
+        session_info = SEGMENT_SESSIONS.get(sid)
+        hls_entry = HLS_CACHE.get(sid)
+    if session_info is None or hls_entry is None:
+        with lock:
+            session_info, _, hls_entry, error_resp = _get_hls_entry_locked(sid, refresh_if_stale=False)
         if error_resp is not None:
             return error_resp
-        tracks_list = hls_entry['tracks'].get(kind, [])
-        if track_idx < 0 or track_idx >= len(tracks_list):
-            return Response(status=404)
-        track = tracks_list[track_idx]
-        if start is None:
-            target_url = track['init_url']
-            hls_init = True
-            hls_t0 = None
-        else:
-            target_url = track['media_url_template'].replace('$Time$', str(start))
-            hls_init = False
-            hls_t0 = Decimal(repr(hls['t0'])) if hls.get('t0') else None
-        hls_timescale = track['timescale']
+
+    tracks_list = hls_entry['tracks'].get(kind, [])
+    if track_idx < 0 or track_idx >= len(tracks_list):
+        return Response(status=404)
+    track = tracks_list[track_idx]
+    if start is None:
+        target_url = track['init_url']
+        hls_init = True
+        hls_t0 = None
+    else:
+        target_url = track['media_url_template'].replace('$Time$', str(start))
+        hls_init = False
+        t0 = session_info['hls'].get('t0')
+        hls_t0 = Decimal(repr(t0)) if t0 else None
+    hls_timescale = track['timescale']
 
     return _proxy_upstream_segment(
         sid, session_info, target_url,
