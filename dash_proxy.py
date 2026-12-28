@@ -46,6 +46,7 @@ HLS_AUDIO_NAMES = {
 
 HLS_REFRESH_SECONDS = 3.0
 HLS_MAX_HEAD_BYTES = 4 * 1024 * 1024
+RECORDING_ADDRESS_ATTEMPTS = 4
 
 
 def apply_cors_headers(response):
@@ -474,7 +475,20 @@ def proxy_manifest(stream_info, public_url, channel_id=None):
         return _fetch_manifest(stream_info, public_url, key, prefer_best)
 
 
-def _fetch_manifest(stream_info, public_url, key, prefer_best=False):
+def _needs_another_address(error, stream_info, info, attempts):
+    """Whether to ask Magio for a new address of a recording whose manifest failed with ``error``.
+
+    Magio signs addresses to two copies of a recording at random. One of them can be broken: its
+    addresses always answer 404, while the next address may lead to the good copy.
+    """
+    status = getattr(getattr(error, 'response', None), 'status_code', None)
+    if status != 404 or attempts <= 1 or getattr(info, 'live', True) or not callable(stream_info):
+        return False
+    current_app.logger.warning('Recording address answered 404; asking Magio for another')
+    return True
+
+
+def _fetch_manifest(stream_info, public_url, key, prefer_best=False, attempts=RECORDING_ADDRESS_ATTEMPTS):
     now = time.monotonic()
     with SEGMENT_SESSIONS_LOCK:
         sid = CHANNEL_SESSIONS.get(key)
@@ -506,10 +520,10 @@ def _fetch_manifest(stream_info, public_url, key, prefer_best=False):
         url, user_agent, live = cached['manifest_url'], cached['user_agent'], cached.get('live', True)
         origins = list(cached['origins'])
     else:
-        stream_info = stream_info() if callable(stream_info) else stream_info
-        if stream_info.manifest_type != 'mpd':
-            return redirect(stream_info.url, code=303)
-        url, user_agent, live = stream_info.url, stream_info.user_agent, getattr(stream_info, 'live', True)
+        info = stream_info() if callable(stream_info) else stream_info
+        if info.manifest_type != 'mpd':
+            return redirect(info.url, code=303)
+        url, user_agent, live = info.url, info.user_agent, getattr(info, 'live', True)
         sid, origins = uuid.uuid4().hex, []
 
     try:
@@ -530,6 +544,8 @@ def _fetch_manifest(stream_info, public_url, key, prefer_best=False):
         if cached:
             _invalidate_session(source_sid or sid)
             return _fetch_manifest(stream_info, public_url, key, prefer_best)
+        if _needs_another_address(error, stream_info, info, attempts):
+            return _fetch_manifest(stream_info, public_url, key, prefer_best, attempts - 1)
         abort(502)
     except (ET.ParseError, ValueError) as error:
         _record('cdn_errors', error_type=type(error).__name__)
@@ -1163,7 +1179,7 @@ def proxy_hls_master(stream_info, public_url, channel_id=None):
         return _hls_master(stream_info, public_url, key, prefer_best=prefer_best)
 
 
-def _hls_master(stream_info, public_url, key, prefer_best=False):
+def _hls_master(stream_info, public_url, key, prefer_best=False, attempts=RECORDING_ADDRESS_ATTEMPTS):
     now = time.monotonic()
     with SEGMENT_SESSIONS_LOCK:
         sid = CHANNEL_SESSIONS.get(key) if key is not None else None
@@ -1193,6 +1209,8 @@ def _hls_master(stream_info, public_url, key, prefer_best=False):
         if cached:
             _invalidate_session(sid)
             return _hls_master(stream_info, public_url, key, prefer_best=prefer_best)
+        if _needs_another_address(error, stream_info, info, attempts):
+            return _hls_master(stream_info, public_url, key, prefer_best=prefer_best, attempts=attempts - 1)
         abort(502)
     hls['t0'] = t0
     hls.setdefault('started_dynamic', is_dynamic)
@@ -1228,11 +1246,21 @@ def proxy_hls_stitched_master(parts_spec, public_url, channel_id=None):
         return _hls_stitched_master(parts_spec, public_url, key, prefer_best=prefer_best)
 
 
-def _load_stitched_part(sid, role, info, slice_mode, slice_seconds, public_url):
-    origins = []
-    tracks, _, t0, cookies, manifest_url = _load_hls(
-        sid, info.url, info.user_agent, {}, origins, {'t0': None, 'live': False, 'public_url': public_url},
-    )
+def _load_stitched_part(sid, role, factory, info, slice_mode, slice_seconds, public_url):
+    # Neighbours are optional, so they may delay the movie by one more request only.
+    attempts = RECORDING_ADDRESS_ATTEMPTS if role == 'main' else 2
+    while True:
+        origins = []
+        try:
+            tracks, _, t0, cookies, manifest_url = _load_hls(
+                sid, info.url, info.user_agent, {}, origins, {'t0': None, 'live': False, 'public_url': public_url},
+            )
+            break
+        except requests.RequestException as error:
+            if not _needs_another_address(error, factory, info, attempts):
+                raise
+        attempts -= 1
+        info = factory()
     tracks = _slice_hls_tracks(tracks, slice_mode, slice_seconds)
     if not tracks.get('video') or not tracks['video'][0].get('segments'):
         raise ValueError('No video segments in manifest')
@@ -1263,7 +1291,7 @@ def _hls_stitched_master(parts_spec, public_url, key, prefer_best=False):
             if info.manifest_type != 'mpd':
                 return redirect(info.url, code=303)
             try:
-                main_part = loaded[position] = _load_stitched_part(sid, role, info, slice_mode, slice_seconds, public_url)
+                main_part = loaded[position] = _load_stitched_part(sid, role, factory, info, slice_mode, slice_seconds, public_url)
             except (requests.RequestException, ET.ParseError, ValueError) as error:
                 _record('cdn_errors', error_type=type(error).__name__)
                 current_app.logger.warning('Stitched HLS main fetch failed: %s', type(error).__name__)
@@ -1273,7 +1301,7 @@ def _hls_stitched_master(parts_spec, public_url, key, prefer_best=False):
             info = factory() if callable(factory) else factory
             if info.manifest_type != 'mpd':
                 continue
-            part = _load_stitched_part(sid, role, info, slice_mode, slice_seconds, public_url)
+            part = _load_stitched_part(sid, role, factory, info, slice_mode, slice_seconds, public_url)
             if main_part['tracks'].get('audio') and not part['tracks'].get('audio'):
                 raise ValueError('No audio segments to match the main programme')
         except Exception as error:  # Neighbours are optional, whatever Magio or the CDN answers.

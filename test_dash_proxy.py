@@ -1204,6 +1204,46 @@ class StitchedHlsTests(unittest.TestCase):
                 for kind, count in (('video', 1), ('audio', len(languages['main']))) for idx in range(count)
             }
 
+    def _recording_with_broken_addresses(self, broken, live=False):
+        """Play a recording whose first ``broken`` addresses answer 404; yields (path, status, addresses asked)."""
+        from types import SimpleNamespace
+        from flask import Flask
+        import dash_proxy as dp
+
+        app = Flask(__name__)
+        app.register_blueprint(dp.dash_proxy)
+        asked = []
+
+        def info():
+            asked.append(1)
+            return SimpleNamespace(url=f'http://cdn.test/{len(asked)}/m.mpd', manifest_type='mpd', user_agent='UA', live=live)
+
+        def get(session, url, **kwargs):
+            response = dp.requests.Response()
+            response.url, response._content, response.raw = url, self._make_mpd(1000, 6), MagicMock()
+            response.status_code = 404 if int(url.split('/')[3]) <= broken else 200
+            return response
+
+        app.add_url_rule('/dash', 'd', lambda: dp.proxy_manifest(info, 'http://proxy.test'))
+        app.add_url_rule('/hls', 'h', lambda: dp.proxy_hls_master(info, 'http://proxy.test'))
+        app.add_url_rule('/stitched', 's', lambda: dp.proxy_hls_stitched_master([('main', info, 'full', 0)], 'http://proxy.test'))
+        with patch.object(dp._CDNSession, 'get', get):
+            for path in ('/dash', '/hls', '/stitched'):
+                asked.clear()
+                yield path, app.test_client().get(path).status_code, len(asked)
+
+    def test_recording_asks_for_another_address_after_404(self):
+        self.assertEqual(list(self._recording_with_broken_addresses(2)),
+                         [('/dash', 200, 3), ('/hls', 200, 3), ('/stitched', 200, 3)])
+
+    def test_recording_gives_up_when_every_address_is_broken(self):
+        self.assertEqual(list(self._recording_with_broken_addresses(99)),
+                         [('/dash', 502, 4), ('/hls', 502, 4), ('/stitched', 502, 4)])
+
+    def test_live_404_does_not_spend_more_api_requests(self):
+        self.assertEqual(list(self._recording_with_broken_addresses(99, live=True))[:2],
+                         [('/dash', 502, 1), ('/hls', 502, 1)])
+
     def test_stitched_hls_skips_neighbours_magio_refuses(self):
         from client import NetConnectionError
         from magiogo import ApiCooldownError, MagioGoException
