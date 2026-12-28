@@ -1421,7 +1421,7 @@ def hls_segment(sid, kind, track_idx, start=None):
     else:
         target_url = track['media_url_template'].replace('$Time$', str(start))
         hls_init = False
-        t0 = session_info['hls'].get('t0') if kind != 'subtitles' else None
+        t0 = session_info['hls'].get('t0') if (kind != 'subtitles' or track.get('init_url')) else None
         hls_t0 = Decimal(repr(t0)) if t0 else None
     hls_timescale = track['timescale']
 

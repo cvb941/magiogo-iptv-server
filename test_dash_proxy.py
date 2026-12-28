@@ -1463,3 +1463,80 @@ class HlsImprovementsTests(unittest.TestCase):
             seg = client.get(f'/hls/{sid}/subtitles/0/100000.m4s')
             self.assertEqual(seg.status_code, 200)
             self.assertIn(b'WEBVTT', seg.data)
+
+    def test_hls_fmp4_subtitles_rebase_tfdt(self):
+        from types import SimpleNamespace
+        app, client, dp = self._app_client()
+        mpd = b"""<?xml version="1.0"?>
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="v1" bandwidth="2000000" width="1280" height="720" codecs="avc1.4d401f">
+                <SegmentTemplate timescale="10000000" initialization="v-init.mp4" media="v-$Time$.m4s">
+                  <SegmentTimeline><S t="17000000000000000" d="40000000" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="text" mimeType="application/mp4" lang="slo">
+              <Representation id="sub1" bandwidth="1000" codecs="stpp">
+                <SegmentTemplate timescale="10000000" initialization="sub-init.mp4" media="sub-$Time$.m4s">
+                  <SegmentTimeline><S t="17000000000000000" d="40000000" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"""
+
+        class FakeResp:
+            def __init__(self, url, content, content_type='video/mp4'):
+                self.url = url
+                self.content = content
+                self.status_code = 200
+                self.headers = {'Content-Type': content_type}
+            def raise_for_status(self):
+                pass
+            def iter_content(self, chunk_size=65536):
+                yield self.content
+            def close(self):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        class FakeSession:
+            def __init__(self):
+                self.cookies = dp.requests.cookies.RequestsCookieJar()
+            def get(self, url, **kwargs):
+                if url.endswith('manifest.mpd'):
+                    return FakeResp(url, mpd, 'application/dash+xml')
+                if url.endswith('sub-init.mp4'):
+                    return FakeResp(url, b'ftyp-sub-init')
+                if 'sub-' in url and url.endswith('.m4s'):
+                    return FakeResp(url, moof(17000000020000000) + b'mdat-sub')
+                return FakeResp(url, b'INIT')
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        info = SimpleNamespace(url='http://cdn.test/fmp4sub/manifest.mpd', manifest_type='mpd', user_agent='UA', live=False)
+        with patch.object(dp, '_CDNSession', FakeSession):
+            with app.test_request_context('/movie/u/p/1.m3u8'):
+                master = dp.proxy_hls_master(info, 'http://proxy.test', 'fmp4sub-chan-1')
+            mtxt = master.get_data(as_text=True)
+            self.assertIn('TYPE=SUBTITLES', mtxt)
+            self.assertIn('SUBTITLES="subs"', mtxt)
+            sid = mtxt.split('/hls/')[1].split('/')[0]
+
+            sub_pl = client.get(f'/hls/{sid}/subtitles/0.m3u8')
+            self.assertEqual(sub_pl.status_code, 200)
+            stxt = sub_pl.get_data(as_text=True)
+            self.assertIn('#EXT-X-MAP:URI="0/init.mp4"', stxt)
+
+            init_resp = client.get(f'/hls/{sid}/subtitles/0/init.mp4')
+            self.assertEqual(init_resp.status_code, 200)
+
+            seg = client.get(f'/hls/{sid}/subtitles/0/17000000000000000.m4s')
+            self.assertEqual(seg.status_code, 200)
+            self.assertEqual(tfdt_of(seg.data), 20000000)
