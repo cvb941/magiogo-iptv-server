@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -1145,3 +1145,68 @@ class StitchedHlsTests(unittest.TestCase):
             self.assertNotIn('#EXT-X-DISCONTINUITY', mtxt2)
             self.assertNotIn('#EXT-X-START:', mtxt2)
             self.assertIn('p0/0/2000.m4s', mtxt2)
+
+    def _stitch(self, languages, prev_error=None):
+        """Stitch prev/main/next with the given audio languages; returns (load order, playlists)."""
+        from types import SimpleNamespace
+        from flask import Flask
+        import dash_proxy as dp
+
+        def mpd(start, langs):
+            template = (f'<SegmentTemplate timescale="1" initialization="i.mp4" media="$Time$.m4s"><SegmentTimeline>'
+                        f'<S t="{start}" d="10" r="5"/></SegmentTimeline></SegmentTemplate>')
+            video = ('<AdaptationSet contentType="video"><Representation id="v" bandwidth="1" codecs="avc1.4d401f">'
+                     f'{template}</Representation></AdaptationSet>')
+            audio = ''.join(f'<AdaptationSet contentType="audio" lang="{lang}"><Representation id="{lang}" bandwidth="1" '
+                            f'codecs="mp4a.40.2">{template}</Representation></AdaptationSet>' for lang in langs)
+            return (f'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"><Period>{video}{audio}</Period></MPD>').encode()
+
+        order = []
+
+        def load(name):
+            order.append(name)
+            if name == 'prev' and prev_error is not None:
+                raise prev_error
+            return SimpleNamespace(url=f'http://cdn.test/{name}/m.mpd', manifest_type='mpd', user_agent='UA', live=False)
+
+        def get(session, url, **kwargs):
+            name = url.split('/')[3]
+            response = MagicMock(url=url, content=mpd(1000, languages[name]))
+            response.__enter__.return_value = response
+            return response
+
+        app = Flask(__name__)
+        app.register_blueprint(dp.dash_proxy)
+        with patch.object(dp._CDNSession, 'get', get), app.test_request_context('/movie/u/p/1.m3u8'):
+            master = dp.proxy_hls_stitched_master([
+                ('prev', lambda: load('prev'), 'tail', 20),
+                ('main', lambda: load('main'), 'full', 0),
+                ('next', lambda: load('next'), 'head', 20),
+            ], 'http://proxy.test')
+            sid = master.get_data(as_text=True).split('/hls/')[1].split('/')[0]
+            client = app.test_client()
+            return order, {
+                (kind, idx): client.get(f'/hls/{sid}/{kind}/{idx}.m3u8').get_data(as_text=True)
+                for kind, count in (('video', 1), ('audio', len(languages['main']))) for idx in range(count)
+            }
+
+    def test_stitched_hls_skips_neighbours_magio_refuses(self):
+        from client import NetConnectionError
+        from magiogo import ApiCooldownError, MagioGoException
+
+        languages = {'prev': ['slk'], 'main': ['slk'], 'next': ['slk']}
+        for error in (NetConnectionError('x'), ApiCooldownError(60), MagioGoException('X', 'x')):
+            with self.subTest(error=type(error).__name__):
+                order, playlists = self._stitch(languages, error)
+                self.assertEqual(order, ['main', 'prev', 'next'])
+                video = playlists['video', 0]
+                self.assertEqual(video.count('#EXTINF'), 8)
+                self.assertEqual(video.count('#EXT-X-DISCONTINUITY'), 1)
+                self.assertNotIn('#EXT-X-START:', video)
+
+    def test_stitched_hls_keeps_every_audio_track_as_long_as_the_video(self):
+        for prev in (['slk'], []):
+            with self.subTest(prev=prev):
+                _, playlists = self._stitch({'prev': prev, 'main': ['slk', 'eng'], 'next': ['slk']})
+                shapes = {(p.count('#EXTINF'), p.count('#EXT-X-DISCONTINUITY')) for p in playlists.values()}
+                self.assertEqual(shapes, {(10, 2) if prev else (8, 1)})

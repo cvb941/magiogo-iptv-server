@@ -57,8 +57,9 @@ def _offpeak_score(start_dt):
     return 0
 
 
-def _stable_vod_id(schedule_id, used_ids):
-    vid = (zlib.crc32(str(schedule_id).encode('utf-8')) & 0x7FFFFFFF) or 1
+def _stable_vod_id(title, year, used_ids):
+    # Identify the movie, not the airing: a repeat may replace the airing while clients keep the ID.
+    vid = (zlib.crc32(f'{title}:{year}'.encode('utf-8')) & 0x7FFFFFFF) or 1
     while vid in used_ids:
         vid = (vid % 0x7FFFFFFF) + 1
     used_ids.add(vid)
@@ -193,7 +194,7 @@ class Xtream:
                 year = str(p.year) if p.year is not None else ''
                 start_ts = p.start_time.replace(tzinfo=dt.UTC).timestamp()
                 end_ts = p.end_time.replace(tzinfo=dt.UTC).timestamp()
-                stream_id = _stable_vod_id(schedule_id, used_ids)
+                stream_id = _stable_vod_id(p.title.strip().lower(), year, used_ids)
                 entry = {
                     'stream_id': stream_id,
                     'schedule_id': schedule_id,

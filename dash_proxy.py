@@ -1040,6 +1040,20 @@ def proxy_hls_stitched_master(parts_spec, public_url, channel_id=None):
         return _hls_stitched_master(parts_spec, public_url, key)
 
 
+def _load_stitched_part(sid, role, info, slice_mode, slice_seconds, public_url):
+    origins = []
+    tracks, _, t0, cookies, manifest_url = _load_hls(
+        sid, info.url, info.user_agent, {}, origins, {'t0': None, 'live': False, 'public_url': public_url},
+    )
+    tracks = _slice_hls_tracks(tracks, slice_mode, slice_seconds)
+    if not tracks.get('video') or not tracks['video'][0].get('segments'):
+        raise ValueError('No video segments in manifest')
+    return {
+        'role': role, 'manifest_url': manifest_url, 'user_agent': info.user_agent,
+        'cookies': cookies, 'origins': origins, 't0': t0, 'tracks': tracks,
+    }
+
+
 def _hls_stitched_master(parts_spec, public_url, key):
     now = time.monotonic()
     with SEGMENT_SESSIONS_LOCK:
@@ -1052,59 +1066,38 @@ def _hls_stitched_master(parts_spec, public_url, key):
             return _hls_playlist_response(_render_hls_master(HLS_CACHE[sid]['tracks'], public_url, sid))
 
     sid = uuid.uuid4().hex
-    loaded_parts = []
-    main_meta = None
-    all_origins = []
-    start_offset = 0.0
-
-    for role, factory, slice_mode, slice_seconds in parts_spec:
+    loaded = {}
+    # Main goes first: a neighbour that hits Magio's rate limit must not hold up or fail the movie.
+    for position, (role, factory, slice_mode, slice_seconds) in sorted(
+            enumerate(parts_spec), key=lambda item: item[1][0] != 'main'):
+        if role == 'main':
+            info = factory() if callable(factory) else factory
+            if info.manifest_type != 'mpd':
+                return redirect(info.url, code=303)
+            try:
+                main_part = loaded[position] = _load_stitched_part(sid, role, info, slice_mode, slice_seconds, public_url)
+            except (requests.RequestException, ET.ParseError, ValueError) as error:
+                _record('cdn_errors', error_type=type(error).__name__)
+                current_app.logger.warning('Stitched HLS main fetch failed: %s', type(error).__name__)
+                abort(502)
+            continue
         try:
             info = factory() if callable(factory) else factory
             if info.manifest_type != 'mpd':
-                if role == 'main':
-                    return redirect(info.url, code=303)
                 continue
-            part_origins = []
-            part_hls = {'t0': None, 'live': False, 'public_url': public_url}
-            tracks, _, t0, cookies, manifest_url = _load_hls(
-                sid, info.url, info.user_agent, {}, part_origins, part_hls,
-            )
-            tracks = _slice_hls_tracks(tracks, slice_mode, slice_seconds)
-            if not tracks.get('video') or not tracks['video'][0].get('segments'):
-                if role == 'main':
-                    raise ValueError('No video segments in main manifest')
-                continue
-        except (requests.RequestException, ET.ParseError, ValueError) as error:
-            _record('cdn_errors', error_type=type(error).__name__)
-            if role == 'main':
-                current_app.logger.warning('Stitched HLS main fetch failed: %s', type(error).__name__)
-                abort(502)
-            current_app.logger.debug('Stitched HLS %s part skipped: %s', role, type(error).__name__)
+            part = _load_stitched_part(sid, role, info, slice_mode, slice_seconds, public_url)
+            if main_part['tracks'].get('audio') and not part['tracks'].get('audio'):
+                raise ValueError('No audio segments to match the main programme')
+        except Exception as error:  # Neighbours are optional, whatever Magio or the CDN answers.
+            current_app.logger.warning('Stitched HLS %s part skipped: %s', role, type(error).__name__)
             continue
+        loaded[position] = part
 
-        for origin in part_origins:
-            if origin not in all_origins:
-                all_origins.append(origin)
-        part_idx = len(loaded_parts)
-        if role == 'prev':
-            start_offset = sum(d for d, _, _ in tracks['video'][0]['segments'])
-        meta = {
-            'role': role,
-            'manifest_url': manifest_url,
-            'user_agent': info.user_agent,
-            'cookies': cookies,
-            'origins': part_origins,
-            't0': t0,
-            'tracks': tracks,
-        }
-        loaded_parts.append(meta)
-        if role == 'main':
-            main_meta = (part_idx, meta)
+    loaded_parts = [loaded[position] for position in sorted(loaded)]
+    all_origins = list(dict.fromkeys(origin for part in loaded_parts for origin in part['origins']))
+    start_offset = sum(d for part in loaded_parts if part['role'] == 'prev'
+                       for d, _, _ in part['tracks']['video'][0]['segments'])
 
-    if main_meta is None:
-        abort(502)
-
-    main_idx, main_part = main_meta
     stitched_tracks = {'video': [], 'audio': []}
     for kind in ('video', 'audio'):
         main_items = main_part['tracks'].get(kind, [])
@@ -1115,9 +1108,8 @@ def _hls_stitched_master(parts_spec, public_url, key):
                 if not p_items:
                     continue
                 if kind == 'audio' and main_track.get('lang'):
-                    src = next((t for t in p_items if t.get('lang') == main_track['lang']), None)
-                    if src is None:
-                        continue
+                    # Without the language, use another track: a gap would shift this audio against the video.
+                    src = next((t for t in p_items if t.get('lang') == main_track['lang']), p_items[0])
                     src_idx = p_items.index(src)
                 else:
                     src_idx = track_idx if track_idx < len(p_items) else 0

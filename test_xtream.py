@@ -397,6 +397,17 @@ class XtreamTests(unittest.TestCase):
             self.assertEqual(self.api('get_vod_categories').json, [])
             self.assertEqual(self.api('get_vod_streams').json, [])
 
+    def test_movie_id_survives_a_repeat_replacing_the_airing(self):
+        today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        airings = [self._make_airing('4099', 1, 'Film', -3000, 90, year='2022')]
+        self.magio._epg_days = {today: (time.monotonic(), airings)}
+        with patch('xtream._offpeak_score', return_value=0):
+            before = self.service.vod_movies()[0]
+            airings.append(self._make_airing('4099', 2, 'Film', -120, 90, year='2022'))
+            self.service._vod_cache['at'] = 1.0
+            after = self.service.vod_movie(before['stream_id'])
+        self.assertEqual((before['schedule_id'], after['schedule_id']), ('1', '2'))
+
     def test_movie_vod_routes_proxy_hls_and_dash_and_reject_unknown(self):
         today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
         self.magio._epg_days = {today: (time.monotonic(), [
