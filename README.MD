@@ -43,14 +43,15 @@ After launching the program, the generated files are available at:
 
 `127.0.0.1:5000/magioGuide.xmltv.gz`
 
-Live DASH streams keep all video qualities by default. Append `?quality=best` to a
-channel URL, e.g. `/channel/4598?quality=best`, to keep only the highest resolution
-and bitrate within each video group. Audio tracks are preserved; no transcoding
-is performed. `?quality=all` keeps all qualities. This option does not filter archives.
+DASH and HLS streams keep all video qualities by default (`?quality=all`). Append
+`?quality=best` to a stream URL (e.g. `/channel/4598?quality=best`,
+`/live/<user>/<pass>/4598.m3u8?quality=best`, or `/timeshift/...m3u8?quality=best`)
+to keep only the highest resolution and bitrate. Audio and subtitle tracks are
+preserved; no transcoding is performed.
 
 Clients that only take a playlist URL, such as Jellyfin's M3U tuner or Threadfin, can
-request `/magioPlaylist.m3u8?quality=best` instead; every channel URL in that playlist
-then carries `?quality=best`.
+request `/magioPlaylist.m3u8?quality=best` or `/get.php?output=m3u8&quality=best`
+instead; every channel URL in that playlist then carries `?quality=best`.
 
 
 ## Setup instructions

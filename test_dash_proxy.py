@@ -1540,3 +1540,116 @@ class HlsImprovementsTests(unittest.TestCase):
             seg = client.get(f'/hls/{sid}/subtitles/0/17000000000000000.m4s')
             self.assertEqual(seg.status_code, 200)
             self.assertEqual(tfdt_of(seg.data), 20000000)
+
+    def test_hls_quality_selection_matches_dash_and_reuses_session(self):
+        from types import SimpleNamespace
+        app, _, dp = self._app_client()
+        mpd = b"""<?xml version="1.0"?>
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="v540" bandwidth="1800000" width="960" height="540" codecs="avc1.4d401f">
+                <SegmentTemplate timescale="1" initialization="$RepresentationID$-init.mp4" media="$RepresentationID$-$Time$.m4s">
+                  <SegmentTimeline><S t="0" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+              <Representation id="v720low" bandwidth="1500000" width="1280" height="720" codecs="avc1.4d401f">
+                <SegmentTemplate timescale="1" initialization="$RepresentationID$-init.mp4" media="$RepresentationID$-$Time$.m4s">
+                  <SegmentTimeline><S t="0" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+              <Representation id="v720high" bandwidth="3400000" width="1280" height="720" codecs="avc1.640028">
+                <SegmentTemplate timescale="1" initialization="$RepresentationID$-init.mp4" media="$RepresentationID$-$Time$.m4s">
+                  <SegmentTimeline><S t="0" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="slo">
+              <Representation id="a1" bandwidth="128000" codecs="mp4a.40.2">
+                <SegmentTemplate timescale="1" initialization="a1-init.mp4" media="a1-$Time$.m4s">
+                  <SegmentTimeline><S t="0" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="eng">
+              <Representation id="a2" bandwidth="128000" codecs="mp4a.40.2">
+                <SegmentTemplate timescale="1" initialization="a2-init.mp4" media="a2-$Time$.m4s">
+                  <SegmentTimeline><S t="0" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="text" mimeType="application/mp4" lang="slo">
+              <Representation id="s1" bandwidth="1000" codecs="stpp">
+                <SegmentTemplate timescale="1" initialization="s1-init.mp4" media="s1-$Time$.m4s">
+                  <SegmentTimeline><S t="0" d="4" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"""
+
+        fetch_count = 0
+        info_count = 0
+
+        def stream_factory():
+            nonlocal info_count
+            info_count += 1
+            return SimpleNamespace(url='http://cdn.test/q/manifest.mpd', manifest_type='mpd', user_agent='UA', live=False)
+
+        class FakeResp:
+            url = 'http://cdn.test/q/manifest.mpd'
+            content = mpd
+            def raise_for_status(self):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        class FakeSession:
+            def __init__(self):
+                self.cookies = dp.requests.cookies.RequestsCookieJar()
+            def get(self, url, **kwargs):
+                nonlocal fetch_count
+                fetch_count += 1
+                return FakeResp()
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        with patch.object(dp, '_CDNSession', FakeSession):
+            with app.test_request_context('/live/u/p/1.m3u8?quality=unknown'):
+                bad = dp.proxy_hls_master(stream_factory, 'http://proxy.test', 'qual-chan-1')
+            self.assertEqual(bad[1], 400)
+            self.assertEqual(bad[0], {'error': 'invalid_quality', 'supported': ['all', 'best']})
+            self.assertEqual(info_count, 0)
+            self.assertEqual(fetch_count, 0)
+
+            with app.test_request_context('/live/u/p/1.m3u8'):
+                default_resp = dp.proxy_hls_master(stream_factory, 'http://proxy.test', 'qual-chan-1')
+            default_txt = default_resp.get_data(as_text=True)
+            self.assertEqual(default_txt.count('#EXT-X-STREAM-INF:'), 3)
+            self.assertLess(default_txt.index('BANDWIDTH=3400000'), default_txt.index('BANDWIDTH=1500000'))
+            self.assertLess(default_txt.index('BANDWIDTH=1500000'), default_txt.index('BANDWIDTH=1800000'))
+            self.assertEqual(default_txt.count('TYPE=AUDIO'), 2)
+            self.assertEqual(default_txt.count('TYPE=SUBTITLES'), 1)
+            sid_default = default_txt.split('/hls/')[1].split('/')[0]
+
+            with app.test_request_context('/live/u/p/1.m3u8?quality=best'):
+                best_resp = dp.proxy_hls_master(stream_factory, 'http://proxy.test', 'qual-chan-1')
+            best_txt = best_resp.get_data(as_text=True)
+            self.assertEqual(best_txt.count('#EXT-X-STREAM-INF:'), 1)
+            self.assertIn('BANDWIDTH=3400000,RESOLUTION=1280x720', best_txt)
+            self.assertIn(f'/hls/{sid_default}/video/0.m3u8', best_txt)
+            self.assertEqual(best_txt.count('TYPE=AUDIO'), 2)
+            self.assertEqual(best_txt.count('TYPE=SUBTITLES'), 1)
+
+            with app.test_request_context('/live/u/p/1.m3u8?quality=all'):
+                all_resp = dp.proxy_hls_master(stream_factory, 'http://proxy.test', 'qual-chan-1')
+            all_txt = all_resp.get_data(as_text=True)
+            self.assertEqual(all_txt.count('#EXT-X-STREAM-INF:'), 3)
+            self.assertEqual(all_txt.split('/hls/')[1].split('/')[0], sid_default)
+
+        self.assertEqual(info_count, 1)
+        self.assertEqual(fetch_count, 1)
