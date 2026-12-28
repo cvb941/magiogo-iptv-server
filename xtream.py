@@ -550,6 +550,10 @@ def init_xtream(app, magio, storage_dir, context):
         output = request.args.get('output', 'mpd')
         if output not in ('mpd', 'm3u8'):
             return {'error': 'unsupported_output', 'supported': ['mpd', 'm3u8']}, 400
+        quality = request.args.get('quality', 'all')
+        if quality not in ('all', 'best'):
+            return {'error': 'invalid_quality', 'supported': ['all', 'best']}, 400
+        quality_suffix = '?quality=best' if quality == 'best' else ''
         username, password = (quote(os.environ[key], safe='') for key in ('XTREAM_USERNAME', 'XTREAM_PASSWORD'))
         epg = public_url() + '/xmltv.php?' + urlencode({'username': os.environ['XTREAM_USERNAME'], 'password': os.environ['XTREAM_PASSWORD']})
         lines = [f'#EXTM3U x-tvg-url="{epg}"']
@@ -558,7 +562,7 @@ def init_xtream(app, magio, storage_dir, context):
             logo = c['logo'].replace('"', '%22').replace('\r', '').replace('\n', '')
             group = c['category'].replace('"', "'").replace('\r', '').replace('\n', '')
             lines.extend([f'#EXTINF:-1 tvg-id="{c["id"]}" tvg-logo="{logo}" group-title="{group}",{name}',
-                          f'{public_url()}/live/{username}/{password}/{c["id"]}.{output}'])
+                          f'{public_url()}/live/{username}/{password}/{c["id"]}.{output}{quality_suffix}'])
         return Response('\n'.join(lines) + '\n', mimetype='application/x-mpegURL')
 
     app.register_blueprint(api)

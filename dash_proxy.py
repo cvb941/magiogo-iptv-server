@@ -456,11 +456,17 @@ def _rewrite_manifest(content, manifest_url, proxy_base, origins, live_windows=N
     return ET.tostring(root, encoding='utf-8', xml_declaration=True)
 
 
-def proxy_manifest(stream_info, public_url, channel_id=None):
+def _parse_quality_arg():
     quality = request.args.get('quality', 'all')
     if quality not in ('all', 'best'):
-        return {'error': 'invalid_quality', 'supported': ['all', 'best']}, 400
-    prefer_best = quality == 'best'
+        return None, ({'error': 'invalid_quality', 'supported': ['all', 'best']}, 400)
+    return quality == 'best', None
+
+
+def proxy_manifest(stream_info, public_url, channel_id=None):
+    prefer_best, error = _parse_quality_arg()
+    if error is not None:
+        return error
     key = (str(channel_id) + ('|best' if prefer_best else ''), public_url) if channel_id is not None else None
     with SEGMENT_SESSIONS_LOCK:
         lock = CHANNEL_LOCKS.setdefault(key, threading.Lock()) if key is not None else threading.Lock()
@@ -911,7 +917,7 @@ def _parse_hls_tracks(content, manifest_url, proxy_base=None, origins=None, t0=N
             audios.append(track)
         else:
             subtitles.append(track)
-    videos.sort(key=lambda v: v['bandwidth'], reverse=True)
+    videos.sort(key=lambda v: (int(v.get('height') or 0), v['bandwidth']), reverse=True)
     result = {'video': videos, 'audio': audios, 'subtitles': subtitles}
     for kind, items in result.items():
         for track_idx, track in enumerate(items):
@@ -940,7 +946,7 @@ def _hls_sequences(previous, tracks):
     return sequences
 
 
-def _render_hls_master(tracks, public_url, sid):
+def _render_hls_master(tracks, public_url, sid, prefer_best=False):
     base = public_url.rstrip('/')
     lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-INDEPENDENT-SEGMENTS']
     audios = tracks['audio']
@@ -960,7 +966,8 @@ def _render_hls_master(tracks, public_url, sid):
             f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="{s["name"]}"{lang_attr},'
             f'DEFAULT=NO,AUTOSELECT=YES,URI="{base}/hls/{sid}/subtitles/{i}.m3u8"'
         )
-    for i, v in enumerate(tracks['video']):
+    videos = tracks['video'][:1] if prefer_best else tracks['video']
+    for i, v in enumerate(videos):
         codecs = ','.join(c for c in (v['codecs'], audio_codecs) if c)
         attrs = [f'BANDWIDTH={v["bandwidth"] or 3400000}']
         if v.get('width') and v.get('height'):
@@ -1117,14 +1124,17 @@ def _load_hls(sid, url, user_agent, cookies, origins, hls):
 
 
 def proxy_hls_master(stream_info, public_url, channel_id=None):
+    prefer_best, error = _parse_quality_arg()
+    if error is not None:
+        return error
     key = (f'hls:{channel_id}', public_url) if channel_id is not None else None
     with SEGMENT_SESSIONS_LOCK:
         lock = CHANNEL_LOCKS.setdefault(key, threading.Lock()) if key is not None else threading.Lock()
     with lock:
-        return _hls_master(stream_info, public_url, key)
+        return _hls_master(stream_info, public_url, key, prefer_best=prefer_best)
 
 
-def _hls_master(stream_info, public_url, key):
+def _hls_master(stream_info, public_url, key, prefer_best=False):
     now = time.monotonic()
     with SEGMENT_SESSIONS_LOCK:
         sid = CHANNEL_SESSIONS.get(key) if key is not None else None
@@ -1134,7 +1144,7 @@ def _hls_master(stream_info, public_url, key):
         if cached:
             cached['expires'] = now + SEGMENT_SESSION_TTL_SECONDS
             if sid in HLS_CACHE:
-                return _hls_playlist_response(_render_hls_master(HLS_CACHE[sid]['tracks'], public_url, sid))
+                return _hls_playlist_response(_render_hls_master(HLS_CACHE[sid]['tracks'], public_url, sid, prefer_best=prefer_best))
             url, user_agent, cookies = cached['manifest_url'], cached['user_agent'], cached['cookies']
             origins, hls = list(cached['origins']), dict(cached['hls'])
 
@@ -1153,7 +1163,7 @@ def _hls_master(stream_info, public_url, key):
         current_app.logger.warning('HLS DASH fetch failed: %s', type(error).__name__)
         if cached:
             _invalidate_session(sid)
-            return _hls_master(stream_info, public_url, key)
+            return _hls_master(stream_info, public_url, key, prefer_best=prefer_best)
         abort(502)
     hls['t0'] = t0
     hls.setdefault('started_dynamic', is_dynamic)
@@ -1174,7 +1184,7 @@ def _hls_master(stream_info, public_url, key):
     if not cached:
         _record('sessions_created')
     _persist_sessions(force=True)
-    return _hls_playlist_response(_render_hls_master(tracks, public_url, sid))
+    return _hls_playlist_response(_render_hls_master(tracks, public_url, sid, prefer_best=prefer_best))
 
 
 def proxy_hls_stitched_master(parts_spec, public_url, channel_id=None):
