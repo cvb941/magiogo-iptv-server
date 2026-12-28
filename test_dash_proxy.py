@@ -227,9 +227,10 @@ class DashProxyTests(unittest.TestCase):
         proxy.CHANNEL_SESSIONS.clear()
         proxy.CHANNEL_LOCKS.clear()
         proxy.HLS_CACHE.clear()
+        proxy.SEGMENT_CACHE.clear()
         self.now = 1000
         self.wall = 1700000000
-        clock = patch.object(proxy, 'time', SimpleNamespace(monotonic=lambda: self.now, time=lambda: self.wall))
+        clock = patch.object(proxy, 'time', SimpleNamespace(monotonic=lambda: self.now, time=lambda: self.wall, sleep=lambda _: None))
         clock.start()
         self.addCleanup(clock.stop)
         self.stream = SimpleNamespace(url=self.cdn + '/start.mpd', manifest_type='mpd', user_agent='Magio review')
