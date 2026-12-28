@@ -1621,13 +1621,19 @@ class HlsImprovementsTests(unittest.TestCase):
             def raise_for_status(self):
                 pass
             def iter_content(self, chunk_size=65536):
-                yield self.content
+                # Small chunks, so that cue times are split between them.
+                for i in range(0, len(self.content), 7):
+                    yield self.content[i:i + 7]
             def close(self):
                 pass
             def __enter__(self):
                 return self
             def __exit__(self, *args):
                 pass
+
+        # 472222:13:20 is the 1700000000 s at which the timeline starts.
+        ttml = (b'<body begin="00:00:00.000"><p begin="472222:13:22.099" end="472222:13:24.408"/>'
+                b'<p begin="472222:13:19.900" end="472222:13:21"/></body>')
 
         class FakeSession:
             def __init__(self):
@@ -1638,7 +1644,7 @@ class HlsImprovementsTests(unittest.TestCase):
                 if url.endswith('sub-init.mp4'):
                     return FakeResp(url, b'ftyp-sub-init')
                 if 'sub-' in url and url.endswith('.m4s'):
-                    return FakeResp(url, moof(17000000020000000) + b'mdat-sub')
+                    return FakeResp(url, moof(17000000020000000) + ttml)
                 return FakeResp(url, b'INIT')
             def __enter__(self):
                 return self
@@ -1665,6 +1671,12 @@ class HlsImprovementsTests(unittest.TestCase):
             seg = client.get(f'/hls/{sid}/subtitles/0/17000000000000000.m4s')
             self.assertEqual(seg.status_code, 200)
             self.assertEqual(tfdt_of(seg.data), 20000000)
+            # Players time TTML cues by the text itself, so it has to move together with tfdt.
+            self.assertEqual(
+                seg.data[-len(ttml):],
+                b'<body begin="00:00:00.000"><p begin="000000:00:02.099" end="000000:00:04.408"/>'
+                b'<p begin="000000:00:00.000" end="000000:00:01"/></body>')
+            self.assertEqual(len(seg.data), len(moof(0) + ttml))
 
     def test_hls_quality_selection_matches_dash_and_reuses_session(self):
         from types import SimpleNamespace

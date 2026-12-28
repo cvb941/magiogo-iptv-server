@@ -636,6 +636,32 @@ def _rebase_moof_tfdt(buf, t0_seconds, timescale):
     return bytes(out)
 
 
+TTML_CLOCK_TIME = re.compile(rb'(\b(?:begin|end)\s*=\s*["\'])(\d{2,}):(\d\d):(\d\d)(?:\.(\d+))?')
+
+
+def _rebase_ttml_times(buf, t0_seconds):
+    """Subtract t0_seconds from epoch-based TTML cue times, which moving tfdt leaves untouched.
+
+    Every time keeps its length (hours are zero-padded), so no MP4 box size changes.
+    """
+    t0_seconds = Decimal(str(t0_seconds))
+
+    def shift(match):
+        prefix, hours, minutes, seconds, fraction = match.groups()
+        unit = 10 ** len(fraction or b'')
+        whole = int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+        if whole <= 86400:  # Already relative, like the timelines that are not rebased.
+            return match[0]
+        ticks = max(0, whole * unit + int(fraction or 0) - int((t0_seconds * unit).to_integral_value()))
+        whole, ticks = divmod(ticks, unit)
+        text = f'{whole // 3600:0{len(hours)}d}:{whole // 60 % 60:02d}:{whole % 60:02d}'
+        if fraction:
+            text += f'.{ticks:0{len(fraction)}d}'
+        return prefix + text.encode()
+
+    return TTML_CLOCK_TIME.sub(shift, buf)
+
+
 @dash_proxy.route('/segproxy/<sid>/<int:origin_id>/', defaults={'subpath': ''}, methods=['GET', 'HEAD', 'OPTIONS'])
 @dash_proxy.route('/segproxy/<sid>/<int:origin_id>/<path:subpath>', methods=['GET', 'HEAD', 'OPTIONS'])
 def segment_proxy(sid, origin_id, subpath):
@@ -746,6 +772,9 @@ def _proxy_upstream_segment(sid, session_info, target_url, hls_kind=None, hls_in
                     entry = HLS_CACHE.get(sid) or {}
                     ts = entry.get('timescales', {}).get(hls_kind) or hls_timescale
                 it = upstream.iter_content(chunk_size=65536)
+                if hls_kind == 'subtitles':
+                    # Small, and a cue time may straddle two chunks: rewrite the segment as a whole.
+                    it = iter([_rebase_ttml_times(b''.join(it), hls_t0)])
                 head = b''
                 for chunk in it:
                     head += chunk
