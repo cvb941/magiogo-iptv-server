@@ -1146,6 +1146,19 @@ class StitchedHlsTests(unittest.TestCase):
             self.assertNotIn('#EXT-X-START:', mtxt2)
             self.assertIn('p0/0/2000.m4s', mtxt2)
 
+            with app.test_request_context('/movie/u/p/2.m3u8?quality=best'):
+                best_stitch = dp.proxy_hls_stitched_master([
+                    ('main', lambda: make_info('main'), 'full', 0),
+                ], 'http://proxy.test', 'test-stitch-2')
+            self.assertEqual(best_stitch.get_data(as_text=True).count('#EXT-X-STREAM-INF:'), 1)
+
+            with app.test_request_context('/movie/u/p/2.m3u8?quality=bad'):
+                bad_stitch = dp.proxy_hls_stitched_master([
+                    ('main', lambda: make_info('main'), 'full', 0),
+                ], 'http://proxy.test', 'test-stitch-2')
+            self.assertEqual(bad_stitch[1], 400)
+            self.assertEqual(bad_stitch[0], {'error': 'invalid_quality', 'supported': ['all', 'best']})
+
     def _stitch(self, languages, prev_error=None):
         """Stitch prev/main/next with the given audio languages; returns (load order, playlists)."""
         from types import SimpleNamespace

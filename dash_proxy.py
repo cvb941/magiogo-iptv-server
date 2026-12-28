@@ -1189,11 +1189,14 @@ def _hls_master(stream_info, public_url, key, prefer_best=False):
 
 def proxy_hls_stitched_master(parts_spec, public_url, channel_id=None):
     """Serve a static HLS VOD playlist stitching optional prev/next programme slices around main."""
+    prefer_best, error = _parse_quality_arg()
+    if error is not None:
+        return error
     key = (f'hls:{channel_id}', public_url) if channel_id is not None else None
     with SEGMENT_SESSIONS_LOCK:
         lock = CHANNEL_LOCKS.setdefault(key, threading.Lock()) if key is not None else threading.Lock()
     with lock:
-        return _hls_stitched_master(parts_spec, public_url, key)
+        return _hls_stitched_master(parts_spec, public_url, key, prefer_best=prefer_best)
 
 
 def _load_stitched_part(sid, role, info, slice_mode, slice_seconds, public_url):
@@ -1210,7 +1213,7 @@ def _load_stitched_part(sid, role, info, slice_mode, slice_seconds, public_url):
     }
 
 
-def _hls_stitched_master(parts_spec, public_url, key):
+def _hls_stitched_master(parts_spec, public_url, key, prefer_best=False):
     now = time.monotonic()
     with SEGMENT_SESSIONS_LOCK:
         sid = CHANNEL_SESSIONS.get(key) if key is not None else None
@@ -1219,7 +1222,7 @@ def _hls_stitched_master(parts_spec, public_url, key):
             cached = None
         if cached:
             cached['expires'] = now + SEGMENT_SESSION_TTL_SECONDS
-            return _hls_playlist_response(_render_hls_master(HLS_CACHE[sid]['tracks'], public_url, sid))
+            return _hls_playlist_response(_render_hls_master(HLS_CACHE[sid]['tracks'], public_url, sid, prefer_best=prefer_best))
 
     sid = uuid.uuid4().hex
     loaded = {}
@@ -1309,7 +1312,7 @@ def _hls_stitched_master(parts_spec, public_url, key):
             CHANNEL_SESSIONS[key] = sid
     _record('sessions_created')
     _persist_sessions(force=True)
-    return _hls_playlist_response(_render_hls_master(stitched_tracks, public_url, sid))
+    return _hls_playlist_response(_render_hls_master(stitched_tracks, public_url, sid, prefer_best=prefer_best))
 
 
 def _acquire_hls_lock(sid):
@@ -1467,13 +1470,15 @@ def hls_stitched_segment(sid, kind, part_idx, track_idx, start=None):
         return Response(status=404)
     track = tracks_list[track_idx]
     if start is None:
+        if not track.get('init_url'):
+            return Response(status=404)
         target_url = track['init_url']
         hls_init = True
         hls_t0 = None
     else:
         target_url = track['media_url_template'].replace('$Time$', str(start))
         hls_init = False
-        t0 = part_meta.get('t0')
+        t0 = part_meta.get('t0') if (kind != 'subtitles' or track.get('init_url')) else None
         hls_t0 = Decimal(repr(t0)) if t0 else None
     part_session = {
         'user_agent': part_meta['user_agent'],
