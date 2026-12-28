@@ -1226,6 +1226,117 @@ class StitchedHlsTests(unittest.TestCase):
                 self.assertEqual(shapes, {(10, 2) if prev else (8, 1)})
 
 
+    def test_stitched_hls_includes_subtitles_when_prev_has_them_and_skips_if_prev_missing(self):
+        from types import SimpleNamespace
+        from flask import Flask
+        import dash_proxy as dp
+
+        def make_mpd(start_t, count, with_sub=True):
+            sub = ''
+            if with_sub:
+                sub = (
+                    '    <AdaptationSet contentType="text" mimeType="application/mp4" lang="slo">'
+                    '      <Representation id="s1" bandwidth="100" codecs="stpp">'
+                    '        <SegmentTemplate timescale="10000000" initialization="sub-init.mp4" media="sub-$Time$.m4s">'
+                    f'          <SegmentTimeline><S t="{start_t}" d="100000000" r="{count - 1}"/></SegmentTimeline>'
+                    '        </SegmentTemplate>'
+                    '      </Representation>'
+                    '    </AdaptationSet>'
+                )
+            return (
+                '<?xml version="1.0"?>'
+                '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"><Period>'
+                '  <AdaptationSet contentType="video" mimeType="video/mp4">'
+                '    <Representation id="v1" bandwidth="2000000" width="1280" height="720" codecs="avc1.4d401f">'
+                '      <SegmentTemplate timescale="10000000" initialization="init.mp4" media="$Time$.m4s">'
+                f'        <SegmentTimeline><S t="{start_t}" d="100000000" r="{count - 1}"/></SegmentTimeline>'
+                '      </SegmentTemplate>'
+                '    </Representation>'
+                '  </AdaptationSet>'
+                + sub +
+                '</Period></MPD>'
+            ).encode('utf-8')
+
+        class FakeResp:
+            def __init__(self, url, content):
+                self.url = url
+                self.content = content
+                self.status_code = 200
+                self.headers = {'Content-Type': 'video/mp4'}
+            def raise_for_status(self):
+                pass
+            def iter_content(self, chunk_size=65536):
+                yield self.content
+            def close(self):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        def run_case(channel_key, prev_sub):
+            app = Flask(__name__)
+            app.register_blueprint(dp.dash_proxy)
+            client = app.test_client()
+            dp.SEGMENT_CACHE.clear()
+            mpds = {
+                'http://cdn.test/sub-prev/manifest.mpd': make_mpd(17000000000000000, 3, prev_sub),
+                'http://cdn.test/sub-main/manifest.mpd': make_mpd(17000000300000000, 4, True),
+                'http://cdn.test/sub-next/manifest.mpd': make_mpd(17000000700000000, 3, True),
+            }
+
+            class FakeSession:
+                def __init__(self):
+                    self.cookies = dp.requests.cookies.RequestsCookieJar()
+                def get(self, url, **kwargs):
+                    if url in mpds:
+                        return FakeResp(url, mpds[url])
+                    if url.endswith('sub-init.mp4'):
+                        return FakeResp(url, b'ftyp-sub')
+                    if 'sub-' in url and url.endswith('.m4s'):
+                        return FakeResp(url, moof(17000000320000000) + b'mdat-sub')
+                    return FakeResp(url, b'INIT')
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    pass
+
+            def info(name):
+                return SimpleNamespace(url=f'http://cdn.test/{name}/manifest.mpd', manifest_type='mpd', user_agent='UA', live=False)
+
+            with patch.object(dp, '_CDNSession', FakeSession):
+                with app.test_request_context('/movie/u/p/sub.m3u8'):
+                    master = dp.proxy_hls_stitched_master([
+                        ('prev', lambda: info('sub-prev'), 'tail', 20),
+                        ('main', lambda: info('sub-main'), 'full', 0),
+                        ('next', lambda: info('sub-next'), 'head', 15),
+                    ], 'http://proxy.test', channel_key)
+                mtxt = master.get_data(as_text=True)
+                sid = mtxt.split('/hls/')[1].split('/')[0]
+                sub_pl = client.get(f'/hls/{sid}/subtitles/0.m3u8') if prev_sub else None
+                seg = client.get(f'/hls/{sid}/subtitles/p1/0/17000000300000000.m4s') if prev_sub else None
+                return mtxt, sub_pl, seg
+
+        # Case 1: all parts have subtitles -> stitched & tfdt rebased
+        mtxt1, sub_pl, seg = run_case('test-stitch-sub-ok', True)
+        self.assertIn('TYPE=SUBTITLES', mtxt1)
+        self.assertIn('SUBTITLES="subs"', mtxt1)
+        self.assertEqual(sub_pl.status_code, 200)
+        stxt = sub_pl.get_data(as_text=True)
+        self.assertIn('p0/0/', stxt)
+        self.assertIn('p1/0/', stxt)
+        self.assertIn('p2/0/', stxt)
+        self.assertEqual(stxt.count('#EXT-X-DISCONTINUITY'), 2)
+        self.assertIn('#EXT-X-MAP:URI="p1/0/init.mp4"', stxt)
+        self.assertEqual(seg.status_code, 200)
+        self.assertEqual(tfdt_of(seg.data), 20000000)
+
+        # Case 2: prev lacks subtitles -> omitted to prevent start_offset shift
+        mtxt2, _, _ = run_case('test-stitch-sub-no-prev', False)
+        self.assertNotIn('TYPE=SUBTITLES', mtxt2)
+        self.assertNotIn('SUBTITLES="subs"', mtxt2)
+
+
 class HlsImprovementsTests(unittest.TestCase):
     def _app_client(self):
         from flask import Flask

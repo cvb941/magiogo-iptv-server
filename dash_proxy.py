@@ -1257,24 +1257,27 @@ def _hls_stitched_master(parts_spec, public_url, key, prefer_best=False):
     start_offset = sum(d for part in loaded_parts if part['role'] == 'prev'
                        for d, _, _ in part['tracks']['video'][0]['segments'])
 
-    stitched_tracks = {'video': [], 'audio': []}
-    for kind in ('video', 'audio'):
+    stitched_tracks = {'video': [], 'audio': [], 'subtitles': []}
+    for kind in ('video', 'audio', 'subtitles'):
         main_items = main_part['tracks'].get(kind, [])
+        if kind == 'subtitles' and any(p['role'] == 'prev' and not p['tracks'].get('subtitles') for p in loaded_parts):
+            # Omitting pre-roll subtitles would shift the main movie's subtitles earlier by start_offset.
+            continue
         for track_idx, main_track in enumerate(main_items):
             parts_list = []
             for p_idx, p_meta in enumerate(loaded_parts):
                 p_items = p_meta['tracks'].get(kind, [])
                 if not p_items:
                     continue
-                if kind == 'audio' and main_track.get('lang'):
-                    # Without the language, use another track: a gap would shift this audio against the video.
+                if kind in ('audio', 'subtitles') and main_track.get('lang'):
+                    # Without the language, use another track: a gap would shift this track against the video.
                     src = next((t for t in p_items if t.get('lang') == main_track['lang']), p_items[0])
                     src_idx = p_items.index(src)
                 else:
                     src_idx = track_idx if track_idx < len(p_items) else 0
                     src = p_items[src_idx]
                 parts_list.append({
-                    'init': f'p{p_idx}/{src_idx}/init.mp4',
+                    'init': f'p{p_idx}/{src_idx}/init.mp4' if src.get('init_url') else None,
                     'segments': [
                         (dur, f'p{p_idx}/{src_idx}/{start}.m4s', start)
                         for dur, _, start in src['segments']
@@ -1449,7 +1452,7 @@ def hls_segment(sid, kind, track_idx, start=None):
 def hls_stitched_segment(sid, kind, part_idx, track_idx, start=None):
     if request.method == 'OPTIONS':
         return Response(status=204)
-    if kind not in ('video', 'audio'):
+    if kind not in ('video', 'audio', 'subtitles'):
         return Response(status=404)
 
     lock, error_resp = _acquire_hls_lock(sid)
