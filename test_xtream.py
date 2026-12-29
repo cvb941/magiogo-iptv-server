@@ -534,6 +534,77 @@ class XtreamTests(unittest.TestCase):
             self.assertEqual([p[0] for p in parts_spec], ['prev', 'main', 'next'])
             self.assertEqual([p[2] for p in parts_spec], ['tail', 'full', 'head'])
 
+    def test_archive_movies_chains_multiple_short_neighbours_for_preroll_and_postroll(self):
+        ch1 = Channel()
+        ch1.id, ch1.name, ch1.logo, ch1.archive_days = '4099', 'Jednotka HD', 'https://image.test/1.png', 7
+        self.magio.channels.return_value = [ch1]
+        base_day = self.now.replace(hour=12, minute=0, second=0, microsecond=0) - dt.timedelta(days=2)
+        movie_start = base_day.replace(hour=22, minute=15)
+
+        def make_at(schedule_id, title, start_dt, minutes, mscname, year=None):
+            end_dt = start_dt + dt.timedelta(minutes=minutes)
+            return {
+                'channel': {'id': 4099},
+                'scheduleId': schedule_id,
+                'startTimeUTC': int(start_dt.timestamp() * 1000),
+                'endTimeUTC': int(end_dt.timestamp() * 1000),
+                'duration': minutes * 60,
+                'program': {
+                    'programId': schedule_id,
+                    'title': title,
+                    'originalTitle': title,
+                    'episodeTitle': '',
+                    'description': '',
+                    'programValue': {
+                        'episodeId': None,
+                        'seasonNumber': None,
+                        'creationYear': year,
+                        'seriesId': None,
+                    },
+                    'images': [],
+                    'programRole': {'directors': [], 'actors': []},
+                    'programCategory': {'mscname': mscname, 'subCategories': []},
+                },
+            }
+
+        today = base_day.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        self.magio._epg_days = {today: (time.monotonic(), [
+            # 30m earlier prev + 2m immediate prev (default preroll=300s -> tail 180s + full 120s)
+            make_at(40001, 'Earlier Prev', movie_start - dt.timedelta(minutes=32), 30, 'EPG_CATEGORIES_V2_ID.31'),
+            make_at(40002, 'Short Prev', movie_start - dt.timedelta(minutes=2), 2, 'EPG_CATEGORIES_V2_ID.31'),
+            make_at(40003, 'Marecku Test', movie_start, 85, 'MSEPGC_MV', year='1976'),
+            # 5m immediate next (Hymna SR) + 50m after that (Spravy N) (default postroll=900s -> full 300s + head 600s)
+            make_at(40004, 'Hymna SR', movie_start + dt.timedelta(minutes=85), 5, 'EPG_CATEGORIES_V2_ID.31'),
+            make_at(40005, 'Spravy N', movie_start + dt.timedelta(minutes=90), 50, 'EPG_CATEGORIES_V2_ID.31'),
+        ])}
+
+        movie = next(m for m in self.service.vod_movies() if m['title'] == 'Marecku Test')
+        self.assertEqual(movie['prev_schedule_ids'], [('40001', 1800), ('40002', 120)])
+        self.assertEqual(movie['next_schedule_ids'], [('40004', 300), ('40005', 3000)])
+        self.assertEqual(movie['prev_schedule_id'], '40002')
+        self.assertEqual(movie['next_schedule_id'], '40004')
+
+        seen_sids = []
+        self.magio.programme_stream_info = lambda sid: seen_sids.append(sid)
+
+        with patch('xtream.proxy_hls_stitched_master', return_value=Response('#EXTM3U\n', mimetype='application/vnd.apple.mpegurl')) as smock:
+            resp = self.client.get(f"/movie/iptv/local-secret/{movie['stream_id']}.m3u8")
+            self.assertEqual(resp.status_code, 200)
+            parts_spec = smock.call_args.args[0]
+            self.assertEqual(
+                [(p[0], p[2], p[3]) for p in parts_spec],
+                [
+                    ('prev', 'tail', 180),
+                    ('prev', 'full', 0),
+                    ('main', 'full', 0),
+                    ('next', 'full', 0),
+                    ('next', 'head', 600),
+                ],
+            )
+            for _, factory, _, _ in parts_spec:
+                factory()
+            self.assertEqual(seen_sids, ['40001', '40002', '40003', '40004', '40005'])
+
 
 class ArchiveApiTests(unittest.TestCase):
     def test_content_classification_uses_provider_category_and_preserves_episode_identity(self):
