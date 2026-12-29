@@ -19,6 +19,7 @@ from diagnostics import Diagnostics, utc_time
 from magiogo import *
 from parse_season_number import parse_season_number
 from xtream import init_xtream
+from ad_breaks import init_ad_breaks
 
 app = Flask(__name__, static_url_path="/", static_folder="public")
 diagnostics = Diagnostics()
@@ -260,6 +261,7 @@ magio = MagioGo("./storage", magio_username, magio_password, device_type=device_
 magio.diagnostics = diagnostics
 cache_context = [magio_username, device_type, device_name, STREAM_PROFILE]
 xtream = init_xtream(app, magio, 'storage', cache_context)
+init_ad_breaks(app, xtream, 'storage')
 init_session_cache(app, 'storage/dash-sessions.json', cache_context)
 
 # Start HTTP without waiting for Magio; only one refresh can run at a time.
