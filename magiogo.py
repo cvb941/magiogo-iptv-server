@@ -619,17 +619,39 @@ class MagioGo(IPTVClient):
             days = channel_archive_days.get(cid, 0)
             oldest_ms = now_ms - days * 86400 * 1000
             for i, (st_ms, en_ms, sid_str) in enumerate(entries):
-                prev_sid = None
-                next_sid = None
-                if i > 0:
-                    p_st, p_en, p_sid = entries[i - 1]
-                    if p_st > oldest_ms and abs(st_ms - p_en) <= 120_000 and p_sid != sid_str:
-                        prev_sid = p_sid
-                if i + 1 < len(entries):
-                    n_st, n_en, n_sid = entries[i + 1]
-                    if n_st < now_ms and abs(n_st - en_ms) <= 120_000 and n_sid != sid_str:
-                        next_sid = n_sid
-                adj_by_sched[(cid, sid_str, st_ms)] = (prev_sid, next_sid)
+                prev_list = []
+                total_prev = 0
+                seen_sids = {sid_str}
+                cur_st = st_ms
+                j = i - 1
+                while j >= 0 and len(prev_list) < 4 and total_prev < 1800:
+                    p_st, p_en, p_sid = entries[j]
+                    if p_st <= oldest_ms or abs(cur_st - p_en) > 120_000 or p_sid in seen_sids:
+                        break
+                    dur = max(1, int((p_en - p_st) // 1000))
+                    prev_list.append((p_sid, dur))
+                    seen_sids.add(p_sid)
+                    total_prev += dur
+                    cur_st = p_st
+                    j -= 1
+                prev_list.reverse()
+
+                next_list = []
+                total_next = 0
+                seen_sids = {sid_str}
+                cur_en = en_ms
+                j = i + 1
+                while j < len(entries) and len(next_list) < 4 and total_next < 1800:
+                    n_st, n_en, n_sid = entries[j]
+                    if n_st >= now_ms or abs(n_st - cur_en) > 120_000 or n_sid in seen_sids:
+                        break
+                    dur = max(1, int((n_en - n_st) // 1000))
+                    next_list.append((n_sid, dur))
+                    seen_sids.add(n_sid)
+                    total_next += dur
+                    cur_en = n_en
+                    j += 1
+                adj_by_sched[(cid, sid_str, st_ms)] = (prev_list, next_list)
 
         movies, seen = [], set()
         for airing in all_airings:
@@ -655,10 +677,12 @@ class MagioGo(IPTVClient):
             if programme.metadata.get('media_type') != 'movie':
                 continue
             sid_str = str(airing['scheduleId'])
-            prev_sid, next_sid = adj_by_sched.get((cid, sid_str, start_ms), (None, None))
+            prev_list, next_list = adj_by_sched.get((cid, sid_str, start_ms), ([], []))
             programme.metadata['channel_id'] = cid
-            programme.metadata['prev_schedule_id'] = prev_sid
-            programme.metadata['next_schedule_id'] = next_sid
+            programme.metadata['prev_schedule_ids'] = prev_list
+            programme.metadata['next_schedule_ids'] = next_list
+            programme.metadata['prev_schedule_id'] = prev_list[-1][0] if prev_list else None
+            programme.metadata['next_schedule_id'] = next_list[0][0] if next_list else None
             movies.append(programme)
         return sorted(movies, key=lambda p: p.end_time, reverse=True)
 

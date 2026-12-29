@@ -48,6 +48,35 @@ def _archive_vod_postroll_seconds():
     return _env_nonneg_int('MAGIO_XTREAM_ARCHIVE_VOD_POSTROLL_SECONDS', 900)
 
 
+def _roll_parts_spec(role, items, single_sid, target_seconds, magio):
+    if target_seconds <= 0:
+        return []
+    if not items:
+        if not single_sid:
+            return []
+        items = [(single_sid, target_seconds)]
+    remaining = target_seconds
+    parts = []
+    if role == 'prev':
+        for sid, dur in reversed(items):
+            if dur < remaining:
+                parts.append(('prev', lambda s=sid: magio.programme_stream_info(s), 'full', 0))
+                remaining -= dur
+            else:
+                parts.append(('prev', lambda s=sid: magio.programme_stream_info(s), 'tail', remaining))
+                break
+        parts.reverse()
+    else:
+        for sid, dur in items:
+            if dur < remaining:
+                parts.append(('next', lambda s=sid: magio.programme_stream_info(s), 'full', 0))
+                remaining -= dur
+            else:
+                parts.append(('next', lambda s=sid: magio.programme_stream_info(s), 'head', remaining))
+                break
+    return parts
+
+
 def _offpeak_score(start_dt):
     hour = start_dt.hour
     if hour >= 22 or hour < 6:
@@ -200,6 +229,8 @@ class Xtream:
                     'schedule_id': schedule_id,
                     'prev_schedule_id': p.metadata.get('prev_schedule_id'),
                     'next_schedule_id': p.metadata.get('next_schedule_id'),
+                    'prev_schedule_ids': list(p.metadata.get('prev_schedule_ids') or []),
+                    'next_schedule_ids': list(p.metadata.get('next_schedule_ids') or []),
                     'channel_id': cid,
                     'channel_name': channel['name'],
                     'archive_days': channel['archive_days'],
@@ -514,18 +545,21 @@ def init_xtream(app, magio, storage_dir, context):
         if entry is None:
             return {'error': 'archive_unavailable'}, 404
         if hls:
-            preroll = _archive_vod_preroll_seconds() if entry.get('prev_schedule_id') else 0
-            postroll = _archive_vod_postroll_seconds() if entry.get('next_schedule_id') else 0
-            if preroll > 0 or postroll > 0:
-                parts_spec = []
-                if preroll > 0:
-                    prev_sid = entry['prev_schedule_id']
-                    parts_spec.append(('prev', lambda s=prev_sid: magio.programme_stream_info(s), 'tail', preroll))
+            prev_parts = _roll_parts_spec(
+                'prev', entry.get('prev_schedule_ids'), entry.get('prev_schedule_id'),
+                _archive_vod_preroll_seconds(), magio,
+            )
+            next_parts = _roll_parts_spec(
+                'next', entry.get('next_schedule_ids'), entry.get('next_schedule_id'),
+                _archive_vod_postroll_seconds(), magio,
+            )
+            if prev_parts or next_parts:
                 main_sid = entry['schedule_id']
-                parts_spec.append(('main', lambda s=main_sid: magio.programme_stream_info(s), 'full', 0))
-                if postroll > 0:
-                    next_sid = entry['next_schedule_id']
-                    parts_spec.append(('next', lambda s=next_sid: magio.programme_stream_info(s), 'head', postroll))
+                parts_spec = (
+                    prev_parts
+                    + [('main', lambda s=main_sid: magio.programme_stream_info(s), 'full', 0)]
+                    + next_parts
+                )
                 return proxy_hls_stitched_master(
                     parts_spec, public_url(), f"archive-vod:{entry['channel_id']}:{main_sid}",
                 )
