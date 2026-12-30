@@ -1252,11 +1252,67 @@ class StitchedHlsTests(unittest.TestCase):
         for error in (NetConnectionError('x'), ApiCooldownError(60), MagioGoException('X', 'x')):
             with self.subTest(error=type(error).__name__):
                 order, playlists = self._stitch(languages, error)
-                self.assertEqual(order, ['main', 'prev', 'next'])
+                self.assertEqual(order, ['main', 'next', 'prev'])
                 video = playlists['video', 0]
                 self.assertEqual(video.count('#EXTINF'), 8)
                 self.assertEqual(video.count('#EXT-X-DISCONTINUITY'), 1)
                 self.assertNotIn('#EXT-X-START:', video)
+
+    def _stitch_chain(self, refused=(), without_subtitles=()):
+        """Stitch far/near + main + n1/n2; returns (load order, {kind: names of the parts played})."""
+        from types import SimpleNamespace
+        from flask import Flask
+        import dash_proxy as dp
+
+        starts = {'far': 1000, 'near': 2000, 'main': 3000, 'n1': 4000, 'n2': 5000}
+        order = []
+
+        def factory(name):
+            def load():
+                order.append(name)
+                if name in refused:
+                    raise RuntimeError('refused')
+                return SimpleNamespace(url=f'http://cdn.test/{name}/m.mpd', manifest_type='mpd', user_agent='UA', live=False)
+            return load
+
+        def get(session, url, **kwargs):
+            name = url.split('/')[3]
+            content = self._make_mpd(starts[name], 6)
+            if name not in without_subtitles:
+                subtitles = content[content.index(b'<AdaptationSet'):content.index(b'</Period>')].replace(b'video', b'text')
+                content = content.replace(b'</Period>', subtitles + b'</Period>')
+            response = MagicMock(url=url, content=content)
+            response.__enter__.return_value = response
+            return response
+
+        app = Flask(__name__)
+        app.register_blueprint(dp.dash_proxy)
+        with patch.object(dp._CDNSession, 'get', get), app.test_request_context('/movie/u/p/1.m3u8'):
+            master = dp.proxy_hls_stitched_master([
+                ('prev', factory('far'), 'tail', 20), ('prev', factory('near'), 'full', 0),
+                ('main', factory('main'), 'full', 0),
+                ('next', factory('n1'), 'full', 0), ('next', factory('n2'), 'head', 20),
+            ], 'http://proxy.test')
+        tracks = dp.HLS_CACHE[master.get_data(as_text=True).split('/hls/')[1].split('/')[0]]['tracks']
+        names = {start // 1000: name for name, start in starts.items()}
+        return order, {kind: [names[part['segments'][0][2] // 1000] for part in tracks[kind][0]['parts']]
+                       for kind in ('video', 'subtitles') if tracks[kind]}
+
+    def test_stitched_hls_loads_the_chain_outwards_from_the_movie(self):
+        order, played = self._stitch_chain()
+        self.assertEqual(order, ['main', 'n1', 'n2', 'near', 'far'])
+        self.assertEqual(played, dict.fromkeys(('video', 'subtitles'), ['far', 'near', 'main', 'n1', 'n2']))
+
+    def test_stitched_hls_leaves_no_hole_when_a_nearer_programme_is_refused(self):
+        order, played = self._stitch_chain(refused=('n1', 'near'))
+        self.assertEqual(order, ['main', 'n1', 'near'])
+        self.assertEqual(played['video'], ['main'])
+        self.assertEqual(self._stitch_chain(refused=('n2', 'far'))[1]['video'], ['near', 'main', 'n1'])
+
+    def test_stitched_hls_ends_subtitles_where_a_following_programme_lacks_them(self):
+        _, played = self._stitch_chain(without_subtitles=('n1',))
+        self.assertEqual(played['video'], ['far', 'near', 'main', 'n1', 'n2'])
+        self.assertEqual(played['subtitles'], ['far', 'near', 'main'])
 
     def test_stitched_hls_keeps_every_audio_track_as_long_as_the_video(self):
         for prev in (['slk'], []):

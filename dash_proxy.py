@@ -1284,8 +1284,14 @@ def _hls_stitched_master(parts_spec, public_url, key, prefer_best=False):
     sid = uuid.uuid4().hex
     loaded = {}
     # Main goes first: a neighbour that hits Magio's rate limit must not hold up or fail the movie.
+    # Then outwards from it, the end of a late movie before the lead-in.
+    main_position = next(i for i, spec in enumerate(parts_spec) if spec[0] == 'main')
+    broken_roles = set()
     for position, (role, factory, slice_mode, slice_seconds) in sorted(
-            enumerate(parts_spec), key=lambda item: item[1][0] != 'main'):
+            enumerate(parts_spec),
+            key=lambda item: (('main', 'next', 'prev').index(item[1][0]), abs(item[0] - main_position))):
+        if role in broken_roles:
+            continue  # A farther programme without the nearer one would leave a hole in the timeline.
         if role == 'main':
             info = factory() if callable(factory) else factory
             if info.manifest_type != 'mpd':
@@ -1300,12 +1306,14 @@ def _hls_stitched_master(parts_spec, public_url, key, prefer_best=False):
         try:
             info = factory() if callable(factory) else factory
             if info.manifest_type != 'mpd':
+                broken_roles.add(role)
                 continue
             part = _load_stitched_part(sid, role, factory, info, slice_mode, slice_seconds, public_url)
             if main_part['tracks'].get('audio') and not part['tracks'].get('audio'):
                 raise ValueError('No audio segments to match the main programme')
         except Exception as error:  # Neighbours are optional, whatever Magio or the CDN answers.
             current_app.logger.warning('Stitched HLS %s part skipped: %s', role, type(error).__name__)
+            broken_roles.add(role)
             continue
         loaded[position] = part
 
@@ -1325,6 +1333,8 @@ def _hls_stitched_master(parts_spec, public_url, key, prefer_best=False):
             for p_idx, p_meta in enumerate(loaded_parts):
                 p_items = p_meta['tracks'].get(kind, [])
                 if not p_items:
+                    if kind == 'subtitles':
+                        break  # Later parts would move earlier against the video.
                     continue
                 if kind in ('audio', 'subtitles') and main_track.get('lang'):
                     # Without the language, use another track: a gap would shift this track against the video.
