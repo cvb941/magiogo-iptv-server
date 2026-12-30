@@ -50,16 +50,29 @@ class AdBreakParsingTests(unittest.TestCase):
         payload = make_payload()
         payload['adBlocks'].append({'adStartTimeUTC': 'bad', 'adEndTimeUTC': None})
         payload['adBlocks'].append({'adStartTimeUTC': '2026-12-28T16:40:00.000Z', 'adEndTimeUTC': '2026-12-28T16:40:00.200Z'})
-        # Magio published this one for a film that ran without a break.
+        # Too-short (< 30 s) and too-long (> 600 s) blocks without adSkipTimeUTC are dropped.
+        payload['adBlocks'].append({'adStartTimeUTC': '2026-12-28T16:45:00.000Z', 'adSkipTimeUTC': None,
+                                    'adEndTimeUTC': '2026-12-28T16:45:14.000Z'})
+        payload['adBlocks'].append({'adStartTimeUTC': '2026-12-28T17:20:00.000Z', 'adSkipTimeUTC': None,
+                                    'adEndTimeUTC': '2026-12-28T17:35:12.000Z'})
+        # Plausible blocks without adSkipTimeUTC (30 s - 600 s) are preserved with uncertain=True.
         payload['adBlocks'].append({'adStartTimeUTC': '2026-12-28T17:07:18.000Z', 'adSkipTimeUTC': None,
                                     'adEndTimeUTC': '2026-12-28T17:15:22.000Z'})
+        payload['adBlocks'].append({'adStartTimeUTC': '2026-12-28T17:40:00.000Z', 'adSkipTimeUTC': None,
+                                    'adEndTimeUTC': '2026-12-28T17:43:12.000Z'})
         blocks, policy = parse_ad_blocks(payload)
         self.assertEqual(policy, 'PARTIAL_SKIPPABLE')
-        self.assertEqual(len(blocks), 2)
+        self.assertEqual(len(blocks), 4)
+        self.assertNotIn('uncertain', blocks[0])
         self.assertAlmostEqual(blocks[0]['start'], 1798473925.0, places=2)
         self.assertAlmostEqual(blocks[0]['end'], 1798474019.0, places=2)
+        self.assertNotIn('uncertain', blocks[1])
         self.assertAlmostEqual(blocks[1]['start'], 1798475176.0, places=2)
         self.assertAlmostEqual(blocks[1]['skip'], 1798475356.0, places=2)
+        self.assertTrue(blocks[2]['uncertain'])
+        self.assertEqual(blocks[2]['skip'], blocks[2]['end'])
+        self.assertTrue(blocks[3]['uncertain'])
+        self.assertAlmostEqual(blocks[3]['end'] - blocks[3]['start'], 192.0, places=2)
 
     def test_map_non_stitched_uses_t0(self):
         t0 = 1798473900.313
@@ -81,6 +94,28 @@ class AdBreakParsingTests(unittest.TestCase):
         self.assertEqual(len(mapped), 1)
         self.assertAlmostEqual(mapped[0]['start'], 300.0 + (1798473925.0 - 1798473900.313), places=2)
         self.assertAlmostEqual(mapped[0]['end'], 300.0 + (1798474019.0 - 1798473900.313), places=2)
+
+    def test_uncertain_flag_propagates_and_clears_when_merged_with_confirmed(self):
+        t0 = 1798473900.0
+        blocks = [
+            {'start': 1798474000.0, 'end': 1798474192.0, 'skip': 1798474192.0, 'uncertain': True},
+            {'start': 1798474500.0, 'end': 1798474620.0, 'skip': 1798474620.0, 'uncertain': True},
+            {'start': 1798474620.0, 'end': 1798474700.0, 'skip': 1798474700.0},
+        ]
+        calibrated = calibrate_blocks(blocks, 'CME')
+        self.assertTrue(calibrated[0]['uncertain'])
+        self.assertNotIn('uncertain', calibrated[2])
+
+        mapped_single = map_blocks_to_player(calibrated, t0=t0)
+        self.assertEqual(len(mapped_single), 2)
+        self.assertTrue(mapped_single[0]['uncertain'])
+        self.assertNotIn('uncertain', mapped_single[1])
+
+        layout = [(0.0, t0, 1000.0)]
+        mapped_stitched = map_blocks_to_player(calibrated, parts=layout)
+        self.assertEqual(len(mapped_stitched), 2)
+        self.assertTrue(mapped_stitched[0]['uncertain'])
+        self.assertNotIn('uncertain', mapped_stitched[1])
 
 
 class AdBreakCalibrationTests(unittest.TestCase):
@@ -319,6 +354,24 @@ class AdBreaksServiceTests(unittest.TestCase):
             self.assertEqual(disabled.status_code, 200)
             self.assertFalse(disabled.get_json()['enabled'])
             self.assertEqual(disabled.headers['Access-Control-Allow-Origin'], '*')
+
+    def test_endpoint_exposes_uncertain_flag_only_for_null_skip_blocks(self):
+        payload = make_payload()
+        payload['adBlocks'].append({
+            'id': 13505135,
+            'adStartTimeUTC': '2026-12-28T17:10:00.000Z',
+            'adSkipTimeUTC': None,
+            'adEndTimeUTC': '2026-12-28T17:13:12.000Z',
+        })
+        self.http.get.return_value = self._response(200, payload)
+        sid = 'e' * 32
+        self._populate_session(sid, f'hls:archive:4044:{SCHED_ID}', hls_extra={'t0': 1798473900.313})
+        client = self._make_app().test_client()
+        data = client.get(f'/hls/{sid}/adbreaks').get_json()
+        self.assertEqual(len(data['adBreaks']), 3)
+        self.assertNotIn('uncertain', data['adBreaks'][0])
+        self.assertNotIn('uncertain', data['adBreaks'][1])
+        self.assertTrue(data['adBreaks'][2]['uncertain'])
 
 
 if __name__ == '__main__':
