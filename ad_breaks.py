@@ -31,7 +31,8 @@ DISK_CACHE_MAX_AGE = 14 * 86400
 PROGRAMME_MIN_DURATION_FOR_ADS = 60
 CACHE_DIR_NAME = 'ad-breaks-v2'
 MIN_UNCERTAIN_DURATION = 30.0
-MAX_UNCERTAIN_DURATION = 600.0
+# Checked against the video: 7 of 10 blocks of 3-3.5 min were real breaks, none of the 8 longer than 4 min.
+MAX_UNCERTAIN_DURATION = 240.0
 
 # Magio's ad CDN publishes UTC times that are not aligned with the media timeline of every broadcaster.
 # Measured against the video of archive streams (age-rating bug, channel idents, first/last ad frame):
@@ -84,8 +85,8 @@ def parse_ad_blocks(payload):
         if start is None or end is None or end - start < 1.0:
             continue
         if skip is None:
-            # Blocks without a skip time are occasionally real breaks (e.g. ~3-6 min on CME)
-            # and occasionally long bogus outages (up to ~15 min), so flag plausible ones as uncertain.
+            # Blocks without a skip time may be real breaks or planned ones that never aired,
+            # so flag the plausible ones as uncertain.
             if not (MIN_UNCERTAIN_DURATION <= end - start <= MAX_UNCERTAIN_DURATION):
                 continue
             blocks.append({'start': start, 'end': end, 'skip': end, 'uncertain': True})
@@ -144,19 +145,24 @@ def calibrate_blocks(blocks, media_house):
 
 
 def merge_player_intervals(intervals):
+    # An uncertain block must neither become confirmed by touching a real break nor cast doubt on it.
+    merged = [entry for uncertain in (False, True)
+              for entry in _merge_intervals([i for i in intervals if bool(i.get('uncertain')) == uncertain])]
+    return sorted(merged, key=lambda m: (m['start'], m['end']))
+
+
+def _merge_intervals(intervals):
     merged = []
     for item in sorted(intervals, key=lambda x: (x['start'], x['end'])):
         if item['end'] - item['start'] < 0.5 or item['end'] <= 0:
             continue
         start = max(0.0, round(item['start'], 3))
         end = max(start, round(item['end'], 3))
-        skip = max(start, min(end, round(item.get('skip', item['end']), 3)))
+        skip = max(start, min(end, round(item.get('skip', item.get('skipAfter', item['end'])), 3)))
         if merged and start <= merged[-1]['end'] + 0.5:
             prev = merged[-1]
             prev['end'] = max(prev['end'], end)
             prev['skipAfter'] = min(prev['skipAfter'], skip)
-            if not item.get('uncertain'):
-                prev.pop('uncertain', None)
         else:
             entry = {'start': start, 'end': end, 'skipAfter': skip}
             if item.get('uncertain'):
