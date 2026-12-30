@@ -50,6 +50,9 @@ class AdBreakParsingTests(unittest.TestCase):
         payload = make_payload()
         payload['adBlocks'].append({'adStartTimeUTC': 'bad', 'adEndTimeUTC': None})
         payload['adBlocks'].append({'adStartTimeUTC': '2026-12-28T16:40:00.000Z', 'adEndTimeUTC': '2026-12-28T16:40:00.200Z'})
+        # Magio published this one for a film that ran without a break.
+        payload['adBlocks'].append({'adStartTimeUTC': '2026-12-28T17:07:18.000Z', 'adSkipTimeUTC': None,
+                                    'adEndTimeUTC': '2026-12-28T17:15:22.000Z'})
         blocks, policy = parse_ad_blocks(payload)
         self.assertEqual(policy, 'PARTIAL_SKIPPABLE')
         self.assertEqual(len(blocks), 2)
@@ -93,11 +96,11 @@ class AdBreakCalibrationTests(unittest.TestCase):
         self.assertAlmostEqual(block['end'], 1562.0)
         self.assertAlmostEqual(block['skip'], 1188.0)
 
-    def test_joj_starts_earlier_and_ends_much_later(self):
+    def test_joj_ends_later_but_before_the_shortest_trailing_promo(self):
         block, = calibrate_blocks(self.BLOCK, 'JOJ')
-        self.assertAlmostEqual(block['start'], 986.0)
-        self.assertAlmostEqual(block['end'], 1698.0)
-        self.assertAlmostEqual(block['skip'], 1166.0)
+        self.assertAlmostEqual(block['start'], 1000.0)
+        self.assertAlmostEqual(block['end'], 1599.0)
+        self.assertAlmostEqual(block['skip'], 1180.0)
 
     def test_media_house_is_read_from_the_payload(self):
         self.assertEqual(parse_media_house({'mediaHouse': ' joj '}), 'JOJ')
@@ -315,6 +318,7 @@ class AdBreaksServiceTests(unittest.TestCase):
             disabled = client.get('/hls/' + ('a' * 32) + '/adbreaks')
             self.assertEqual(disabled.status_code, 200)
             self.assertFalse(disabled.get_json()['enabled'])
+            self.assertEqual(disabled.headers['Access-Control-Allow-Origin'], '*')
 
 
 if __name__ == '__main__':

@@ -34,15 +34,17 @@ CACHE_DIR_NAME = 'ad-breaks-v2'
 # Magio's ad CDN publishes UTC times that are not aligned with the media timeline of every broadcaster.
 # Measured against the video of archive streams (age-rating bug, channel idents, first/last ad frame):
 # {media house: (shift of the break start, shift of the break end)} in seconds. Values were picked
-# conservatively: a break may end a few seconds late, but its skip should not cut into the programme.
+# conservatively: some of the break may stay, but its skip should not cut into the programme.
 # Override with MAGIO_AD_BREAK_OFFSETS='{"JOJ": [-14, 144]}'. Unknown broadcasters are left as published.
 DEFAULT_AD_BREAK_OFFSETS = {
     'CME': (8.0, 8.0),    # Markiza, Doma, Dajto: CDN times are ~8 s ahead of the video, same duration
-    'JOJ': (-14.0, 144.0),  # JOJ, JOJ Plus, WAU: break starts ~14-20 s earlier and ends ~145-160 s later
+    # JOJ, JOJ Plus, JOJ KRIMI: the start is exact. Trailing promos last 60-190 s, shortest before a film's start.
+    'JOJ': (0.0, 45.0),
 }
 MAX_AD_BREAK_OFFSET = 900.0
 
 ad_breaks = Blueprint('ad_breaks', __name__)
+ad_breaks.after_request(apply_cors_headers)
 
 
 def _enabled():
@@ -76,8 +78,9 @@ def parse_ad_blocks(payload):
             continue
         start = _parse_iso_epoch(item.get('adStartTimeUTC'))
         end = _parse_iso_epoch(item.get('adEndTimeUTC'))
-        skip = _parse_iso_epoch(item.get('adSkipTimeUTC')) or end
-        if start is None or end is None or end - start < 1.0:
+        skip = _parse_iso_epoch(item.get('adSkipTimeUTC'))
+        # Blocks without a skip time are mostly planned breaks that never aired: the programme runs through them.
+        if start is None or end is None or skip is None or end - start < 1.0:
             continue
         skip = max(start, min(end, skip))
         blocks.append({'start': start, 'end': end, 'skip': skip})
@@ -492,7 +495,7 @@ def init_ad_breaks(app, xtream=None, storage_dir='storage'):
 @ad_breaks.route('/hls/<sid>/adbreaks', methods=['GET', 'HEAD', 'OPTIONS'])
 def hls_adbreaks(sid):
     if request.method == 'OPTIONS':
-        return apply_cors_headers(Response(status=204))
+        return Response(status=204)
     if not _enabled():
         return jsonify({'enabled': False, 'adBreaks': []})
     service = current_app.extensions.get('ad_breaks')
@@ -505,4 +508,4 @@ def hls_adbreaks(sid):
     else:
         response = jsonify(result)
     response.headers['Cache-Control'] = 'no-cache'
-    return apply_cors_headers(response)
+    return response
