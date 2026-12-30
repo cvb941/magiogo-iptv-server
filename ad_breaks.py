@@ -30,6 +30,8 @@ STALE_FALLBACK_MAX_AGE = 24 * 3600
 DISK_CACHE_MAX_AGE = 14 * 86400
 PROGRAMME_MIN_DURATION_FOR_ADS = 60
 CACHE_DIR_NAME = 'ad-breaks-v2'
+MIN_UNCERTAIN_DURATION = 30.0
+MAX_UNCERTAIN_DURATION = 600.0
 
 # Magio's ad CDN publishes UTC times that are not aligned with the media timeline of every broadcaster.
 # Measured against the video of archive streams (age-rating bug, channel idents, first/last ad frame):
@@ -79,8 +81,14 @@ def parse_ad_blocks(payload):
         start = _parse_iso_epoch(item.get('adStartTimeUTC'))
         end = _parse_iso_epoch(item.get('adEndTimeUTC'))
         skip = _parse_iso_epoch(item.get('adSkipTimeUTC'))
-        # Blocks without a skip time are mostly planned breaks that never aired: the programme runs through them.
-        if start is None or end is None or skip is None or end - start < 1.0:
+        if start is None or end is None or end - start < 1.0:
+            continue
+        if skip is None:
+            # Blocks without a skip time are occasionally real breaks (e.g. ~3-6 min on CME)
+            # and occasionally long bogus outages (up to ~15 min), so flag plausible ones as uncertain.
+            if not (MIN_UNCERTAIN_DURATION <= end - start <= MAX_UNCERTAIN_DURATION):
+                continue
+            blocks.append({'start': start, 'end': end, 'skip': end, 'uncertain': True})
             continue
         skip = max(start, min(end, skip))
         blocks.append({'start': start, 'end': end, 'skip': skip})
@@ -127,7 +135,10 @@ def calibrate_blocks(blocks, media_house):
         if end - start < 1.0:
             continue
         skip = max(start, min(end, block.get('skip', block['end']) + lead))
-        calibrated.append({'start': start, 'end': end, 'skip': skip})
+        entry = {'start': start, 'end': end, 'skip': skip}
+        if block.get('uncertain'):
+            entry['uncertain'] = True
+        calibrated.append(entry)
     calibrated.sort(key=lambda b: (b['start'], b['end']))
     return calibrated
 
@@ -144,8 +155,13 @@ def merge_player_intervals(intervals):
             prev = merged[-1]
             prev['end'] = max(prev['end'], end)
             prev['skipAfter'] = min(prev['skipAfter'], skip)
+            if not item.get('uncertain'):
+                prev.pop('uncertain', None)
         else:
-            merged.append({'start': start, 'end': end, 'skipAfter': skip})
+            entry = {'start': start, 'end': end, 'skipAfter': skip}
+            if item.get('uncertain'):
+                entry['uncertain'] = True
+            merged.append(entry)
     return [m for m in merged if m['end'] - m['start'] >= 0.5]
 
 
@@ -185,18 +201,24 @@ def map_blocks_to_player(blocks, t0=None, parts=None):
                 e = offset + (e_epoch - first_epoch)
                 sk_epoch = max(s_epoch, min(e_epoch, block.get('skip', block['end'])))
                 sk = offset + (sk_epoch - first_epoch)
-                pieces.append({'start': s, 'end': e, 'skip': sk})
+                piece = {'start': s, 'end': e, 'skip': sk}
+                if block.get('uncertain'):
+                    piece['uncertain'] = True
+                pieces.append(piece)
             intervals.extend(merge_player_intervals(pieces))
         return merge_player_intervals(intervals)
 
     if not t0 or not math.isfinite(t0) or t0 < 86400:
         return []
     for block in blocks:
-        intervals.append({
+        interval = {
             'start': block['start'] - t0,
             'end': block['end'] - t0,
             'skip': block.get('skip', block['end']) - t0,
-        })
+        }
+        if block.get('uncertain'):
+            interval['uncertain'] = True
+        intervals.append(interval)
     return merge_player_intervals(intervals)
 
 
