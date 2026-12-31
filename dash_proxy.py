@@ -1041,11 +1041,21 @@ def _slice_hls_tracks(tracks, mode, seconds):
     if mode == 'tail':
         end_sec = max((start / v_ts) + dur for dur, _, start in v_segs)
         cutoff = end_sec - seconds
-        keep = lambda dur, start, ts: (start / ts) + dur > cutoff
+        kept_v = [seg for seg in v_segs if (seg[2] / v_ts) + seg[0] > cutoff]
+        if not kept_v:
+            return tracks
+        v_first = kept_v[0][2] / v_ts
+        # Match audio/subtitles by segment midpoint against the kept video boundary so
+        # AAC frame-rounding drift (a few ms past the cutoff) cannot pull in an extra 4 s segment.
+        keep = lambda dur, start, ts: (start / ts) + (dur * 0.5) >= v_first
     elif mode == 'head':
         start_sec = v_segs[0][2] / v_ts
         limit = start_sec + seconds
-        keep = lambda dur, start, ts: (start / ts) < limit
+        kept_v = [seg for seg in v_segs if (seg[2] / v_ts) < limit]
+        if not kept_v:
+            return tracks
+        v_end = (kept_v[-1][2] / v_ts) + kept_v[-1][0]
+        keep = lambda dur, start, ts: (start / ts) + (dur * 0.5) <= v_end
     else:
         return tracks
 
