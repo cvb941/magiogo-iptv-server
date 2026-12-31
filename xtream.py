@@ -40,6 +40,14 @@ def _archive_vod_min_minutes():
     return _env_nonneg_int('MAGIO_XTREAM_ARCHIVE_VOD_MIN_MINUTES', 8)
 
 
+def _archive_series_enabled():
+    return os.environ.get('MAGIO_XTREAM_ARCHIVE_SERIES', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def _archive_series_min_minutes():
+    return _env_nonneg_int('MAGIO_XTREAM_ARCHIVE_SERIES_MIN_MINUTES', 5)
+
+
 def _archive_vod_preroll_seconds():
     return _env_nonneg_int('MAGIO_XTREAM_ARCHIVE_VOD_PREROLL_SECONDS', 300)
 
@@ -86,13 +94,17 @@ def _offpeak_score(start_dt):
     return 0
 
 
+def _stable_int_id(key, used_ids):
+    val = (zlib.crc32(key.encode('utf-8')) & 0x7FFFFFFF) or 1
+    while val in used_ids:
+        val = (val % 0x7FFFFFFF) + 1
+    used_ids.add(val)
+    return val
+
+
 def _stable_vod_id(title, year, used_ids):
     # Identify the movie, not the airing: a repeat may replace the airing while clients keep the ID.
-    vid = (zlib.crc32(f'{title}:{year}'.encode('utf-8')) & 0x7FFFFFFF) or 1
-    while vid in used_ids:
-        vid = (vid % 0x7FFFFFFF) + 1
-    used_ids.add(vid)
-    return vid
+    return _stable_int_id(f'{title}:{year}', used_ids)
 
 
 def _format_duration(seconds):
@@ -114,6 +126,8 @@ class Xtream:
         self.epg_locks = {}
         self._vod_cache = {'at': 0.0, 'items': [], 'by_id': {}}
         self._vod_lock = threading.Lock()
+        self._series_cache = {'at': 0.0, 'series': [], 'by_id': {}, 'episodes_by_id': {}}
+        self._series_lock = threading.Lock()
         self.data = {'context': self.context, 'channels': [], 'updated': 0, 'epg': {}}
         try:
             saved = json.loads(self.path.read_text(encoding='utf-8'))
@@ -281,6 +295,168 @@ class Xtream:
             return None
         return movie
 
+    def _refresh_series_cache(self):
+        channels = self.channels()
+        ch_map = {c['id']: c for c in channels if c['archive_days'] > 0}
+        ch_days = {cid: c['archive_days'] for cid, c in ch_map.items()}
+        min_secs = _archive_series_min_minutes() * 60
+        raw = self.magio.archive_series(ch_days, min_duration_seconds=min_secs) if ch_days else []
+
+        best_by_ep = {}
+        for p in raw:
+            cid = p.metadata.get('channel_id', '')
+            channel = ch_map.get(cid)
+            schedule_id = p.metadata.get('schedule_id')
+            if channel is None or not schedule_id or p.episodeNo is None:
+                continue
+            series_name = (p.metadata.get('series_name') or p.title or '').strip()
+            if not series_name:
+                continue
+            season_num = p.seasonNo if (p.seasonNo is not None and p.seasonNo >= 0) else 1
+            episode_num = int(p.episodeNo)
+            dedup_key = (series_name.lower(), season_num, episode_num)
+            end_ts = p.end_time.replace(tzinfo=dt.UTC).timestamp()
+            rank = (_offpeak_score(p.start_time), end_ts)
+            prev = best_by_ep.get(dedup_key)
+            if prev is None or rank > prev[0]:
+                best_by_ep[dedup_key] = (rank, p, channel, series_name, season_num, episode_num)
+
+        grouped = {}
+        for _, p, channel, series_name, season_num, episode_num in best_by_ep.values():
+            grouped.setdefault(series_name.lower(), []).append((p, channel, series_name, season_num, episode_num))
+
+        series_list = []
+        by_id = {}
+        episodes_by_id = {}
+        used_series_ids = set()
+        used_ep_ids = set()
+
+        ordered_groups = sorted(
+            grouped.items(),
+            key=lambda kv: max(item[0].end_time for item in kv[1]),
+            reverse=True,
+        )
+        for s_key, ep_rows in ordered_groups:
+            ep_rows.sort(key=lambda item: (item[3], item[4]))
+            # Pick metadata (cover, description, channel) from the newest airing of this series.
+            newest_p, newest_ch, series_name, _, _ = max(ep_rows, key=lambda item: item[0].end_time)
+            series_id = _stable_int_id(f'series:{s_key}', used_series_ids)
+            last_mod = int(newest_p.end_time.replace(tzinfo=dt.UTC).timestamp())
+            run_times = [max(0, int((p.end_time - p.start_time).total_seconds() // 60)) for p, _, _, _, _ in ep_rows]
+            avg_runtime = round(sum(run_times) / len(run_times)) if run_times else None
+            if avg_runtime == 0:
+                avg_runtime = None
+
+            seasons_map = {}
+            for p, channel, s_name, season_num, episode_num in ep_rows:
+                start_ts = p.start_time.replace(tzinfo=dt.UTC).timestamp()
+                end_ts = p.end_time.replace(tzinfo=dt.UTC).timestamp()
+                dur_secs = max(0, int(end_ts - start_ts))
+                ep_id = _stable_int_id(f'ep:{s_key}:S{season_num}:E{episode_num}', used_ep_ids)
+                ep_title = (p.metadata.get('episode_title') or '').strip()
+                title = ep_title or f'{s_name} S{season_num:02d}E{episode_num:02d}'
+                ep_entry = {
+                    'episode_id': ep_id,
+                    'series_id': series_id,
+                    'schedule_id': str(p.metadata['schedule_id']),
+                    'prev_schedule_id': p.metadata.get('prev_schedule_id'),
+                    'next_schedule_id': p.metadata.get('next_schedule_id'),
+                    'prev_schedule_ids': list(p.metadata.get('prev_schedule_ids') or []),
+                    'next_schedule_ids': list(p.metadata.get('next_schedule_ids') or []),
+                    'channel_id': p.metadata.get('channel_id', ''),
+                    'channel_name': channel['name'],
+                    'archive_days': channel['archive_days'],
+                    'season': season_num,
+                    'episode_num': episode_num,
+                    'title': title,
+                    'episode_title': ep_title,
+                    'description': p.description or '',
+                    'poster': p.poster or '',
+                    'thumbnail': p.thumbnail or '',
+                    'year': str(p.year) if p.year is not None else '',
+                    'start': start_ts,
+                    'end': end_ts,
+                    'duration_secs': dur_secs,
+                }
+                seasons_map.setdefault(season_num, []).append(ep_entry)
+                episodes_by_id[ep_id] = ep_entry
+
+            cover = newest_p.poster or newest_p.thumbnail or ''
+            backdrop = [newest_p.thumbnail] if newest_p.thumbnail else []
+            s_entry = {
+                'series_id': series_id,
+                'name': series_name,
+                'cover': cover,
+                'backdrop_path': backdrop,
+                'plot': newest_p.description or '',
+                'cast': ', '.join(newest_p.actors or []),
+                'director': ', '.join(newest_p.directors or []),
+                'genre': ', '.join(newest_p.genres or []),
+                'last_modified': last_mod,
+                'episode_run_time': avg_runtime,
+                'category_id': newest_ch['id'],
+                'seasons_map': seasons_map,
+            }
+            series_list.append(s_entry)
+            by_id[series_id] = s_entry
+
+        self._series_cache = {
+            'at': time.time(),
+            'series': series_list,
+            'by_id': by_id,
+            'episodes_by_id': episodes_by_id,
+        }
+
+    def vod_series(self):
+        if not _archive_series_enabled():
+            return []
+        with self._series_lock:
+            if not (self._series_cache['at'] > 0 and time.time() - self._series_cache['at'] < 300):
+                self._refresh_series_cache()
+            return list(self._series_cache['series'])
+
+    def series_categories(self):
+        series_items = self.vod_series()
+        if not series_items:
+            return []
+        present = {s['category_id'] for s in series_items}
+        return [(c['id'], c['name']) for c in self.channels() if c['id'] in present]
+
+    def vod_series_info(self, series_id):
+        if not _archive_series_enabled():
+            return None
+        try:
+            key = int(series_id)
+        except (TypeError, ValueError):
+            return None
+        with self._series_lock:
+            cache_valid = self._series_cache['at'] > 0 and time.time() - self._series_cache['at'] < 300
+            entry = self._series_cache['by_id'].get(key) if cache_valid else None
+            if entry is None and not cache_valid:
+                self._refresh_series_cache()
+                entry = self._series_cache['by_id'].get(key)
+            return entry
+
+    def vod_series_episode(self, episode_id):
+        if not _archive_series_enabled():
+            return None
+        try:
+            key = int(episode_id)
+        except (TypeError, ValueError):
+            return None
+        with self._series_lock:
+            cache_valid = self._series_cache['at'] > 0 and time.time() - self._series_cache['at'] < 300
+            ep = self._series_cache['episodes_by_id'].get(key) if cache_valid else None
+            if ep is None and not cache_valid:
+                self._refresh_series_cache()
+                ep = self._series_cache['episodes_by_id'].get(key)
+        if ep is None:
+            return None
+        now = time.time()
+        if not (now - ep['archive_days'] * 86400 < ep['start'] < ep['end'] <= now):
+            return None
+        return ep
+
     def channel(self, channel_id):
         channel = next((c for c in self.channels() if c['id'] == str(channel_id)), None)
         if channel is None:
@@ -437,8 +613,84 @@ def init_xtream(app, magio, storage_dir, context):
                     'container_extension': 'm3u8',
                 },
             }
-        if action in ('get_series_categories', 'get_series'):
-            return []
+        if action == 'get_series_categories':
+            return [{'category_id': cid, 'category_name': name, 'parent_id': 0}
+                    for cid, name in service.series_categories()]
+        if action == 'get_series':
+            category = request.values.get('category_id', '')
+            return [{
+                'num': i,
+                'name': s['name'],
+                'series_id': s['series_id'],
+                'cover': s['cover'],
+                'plot': s['plot'],
+                'cast': s['cast'],
+                'director': s['director'],
+                'genre': s['genre'],
+                'last_modified': s['last_modified'],
+                'rating': None,
+                'rating_5based': None,
+                'backdrop_path': list(s['backdrop_path']),
+                'youtube_trailer': '',
+                'episode_run_time': s['episode_run_time'],
+                'category_id': s['category_id'],
+            } for i, s in enumerate(service.vod_series(), 1) if category in ('', s['category_id'])]
+        if action == 'get_series_info':
+            series = service.vod_series_info(request.values.get('series_id', ''))
+            if series is None:
+                return {}
+            seasons = []
+            episodes = {}
+            for season_num in sorted(series['seasons_map']):
+                eps = series['seasons_map'][season_num]
+                seasons.append({
+                    'air_date': None,
+                    'episode_count': len(eps),
+                    'id': season_num,
+                    'name': f'Season {season_num}',
+                    'overview': '',
+                    'season_number': season_num,
+                    'cover': series['cover'],
+                    'cover_big': series['cover'],
+                })
+                episodes[str(season_num)] = [{
+                    'id': str(ep['episode_id']),
+                    'episode_num': ep['episode_num'],
+                    'title': ep['title'],
+                    'container_extension': 'm3u8',
+                    'info': {
+                        'movie_image': ep['poster'] or ep['thumbnail'] or series['cover'],
+                        'plot': ep['description'],
+                        'releasedate': ep['year'] or None,
+                        'rating': None,
+                        'duration_secs': ep['duration_secs'],
+                    },
+                    'custom_sid': '',
+                    'added': int(ep['end']),
+                    'season': ep['season'],
+                    'direct_source': '',
+                } for ep in eps]
+            return {
+                'seasons': seasons,
+                'info': {
+                    'name': series['name'],
+                    'cover': series['cover'],
+                    'plot': series['plot'],
+                    'cast': series['cast'],
+                    'director': series['director'],
+                    'genre': series['genre'],
+                    'last_modified': series['last_modified'],
+                    'rating': None,
+                    'rating_5based': None,
+                    'backdrop_path': list(series['backdrop_path']),
+                    'youtube_trailer': '',
+                    'episode_run_time': series['episode_run_time'],
+                    'category_id': series['category_id'],
+                    'tmdb': None,
+                    'imdb': None,
+                },
+                'episodes': episodes,
+            }
         if action == 'get_live_streams':
             category = request.values.get('category_id', '')
             return [dict(num=i, name=c['name'], stream_type='live', stream_id=int(c['id']), stream_icon=c['logo'],
@@ -534,14 +786,7 @@ def init_xtream(app, magio, storage_dir, context):
         proxy_fn = proxy_hls_master if hls else proxy_manifest
         return proxy_fn(lambda: magio.programme_stream_info(schedule_id), public_url(), f"archive:{channel['id']}:{schedule_id}")
 
-    @api.route('/movie/<username>/<password>/<int:vod_id>', defaults={'hls': False})
-    @api.route('/movie/<username>/<password>/<int:vod_id>.mpd', defaults={'hls': False})
-    @api.route('/movie/<username>/<password>/<int:vod_id>.m3u8', defaults={'hls': True}, methods=['GET', 'HEAD', 'OPTIONS'])
-    def movie(username, password, vod_id, hls=False):
-        if request.method == 'OPTIONS':
-            from dash_proxy import apply_cors_headers
-            return apply_cors_headers(Response(status=204))
-        entry = service.vod_movie(vod_id)
+    def _serve_archive_vod(entry, hls):
         if entry is None:
             return {'error': 'archive_unavailable'}, 404
         if hls:
@@ -568,8 +813,30 @@ def init_xtream(app, magio, storage_dir, context):
         return proxy_manifest(lambda: magio.programme_stream_info(entry['schedule_id']), public_url(),
                               f"archive:{entry['channel_id']}:{entry['schedule_id']}")
 
+    @api.route('/movie/<username>/<password>/<int:vod_id>', defaults={'hls': False})
+    @api.route('/movie/<username>/<password>/<int:vod_id>.mpd', defaults={'hls': False})
+    @api.route('/movie/<username>/<password>/<int:vod_id>.m3u8', defaults={'hls': True}, methods=['GET', 'HEAD', 'OPTIONS'])
+    def movie(username, password, vod_id, hls=False):
+        if request.method == 'OPTIONS':
+            from dash_proxy import apply_cors_headers
+            return apply_cors_headers(Response(status=204))
+        return _serve_archive_vod(service.vod_movie(vod_id), hls)
+
     @api.route('/movie/<username>/<password>/<int:vod_id>.<extension>')
     def unsupported_movie_output(username, password, vod_id, extension):
+        return {'error': 'unsupported_output', 'supported': ['m3u8', 'mpd']}, 415
+
+    @api.route('/series/<username>/<password>/<int:episode_id>', defaults={'hls': False})
+    @api.route('/series/<username>/<password>/<int:episode_id>.mpd', defaults={'hls': False})
+    @api.route('/series/<username>/<password>/<int:episode_id>.m3u8', defaults={'hls': True}, methods=['GET', 'HEAD', 'OPTIONS'])
+    def series_episode(username, password, episode_id, hls=False):
+        if request.method == 'OPTIONS':
+            from dash_proxy import apply_cors_headers
+            return apply_cors_headers(Response(status=204))
+        return _serve_archive_vod(service.vod_series_episode(episode_id), hls)
+
+    @api.route('/series/<username>/<password>/<int:episode_id>.<extension>')
+    def unsupported_series_output(username, password, episode_id, extension):
         return {'error': 'unsupported_output', 'supported': ['m3u8', 'mpd']}, 415
 
     @api.route('/xmltv.php')
