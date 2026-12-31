@@ -606,6 +606,224 @@ class XtreamTests(unittest.TestCase):
             self.assertEqual(seen_sids, ['40001', '40002', '40003', '40004', '40005'])
 
 
+    def _make_series_airing(self, channel_id, schedule_id, title, start_offset_min, duration_min,
+                            episode_id, season_number=None, episode_title='', series_id='s100',
+                            mscname='MSEPGC_Series', year='2024'):
+        airing = self._make_airing(
+            channel_id, schedule_id, title, start_offset_min, duration_min,
+            mscname=mscname, year=year, episode_id=str(episode_id),
+        )
+        airing['program']['programValue']['seasonNumber'] = season_number
+        airing['program']['programValue']['seriesId'] = series_id
+        airing['program']['episodeTitle'] = episode_title
+        return airing
+
+    def test_archive_series_exposed_as_xtream_series_api_and_grouped(self):
+        ch1 = Channel()
+        ch1.id, ch1.name, ch1.logo, ch1.archive_days = '4099', 'Jednotka HD', 'https://image.test/1.png', 7
+        ch2 = Channel()
+        ch2.id, ch2.name, ch2.logo, ch2.archive_days = '4146', 'Dvojka HD', 'https://image.test/2.png', 7
+        self.magio.channels.return_value = [ch1, ch2]
+        today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        self.magio._epg_days = {today: (time.monotonic(), [
+            self._make_series_airing('4099', 50001, 'Teoria III.', -600, 25, episode_id=1, episode_title='Pilot'),
+            self._make_series_airing('4099', 50002, 'Teoria III.', -500, 25, episode_id=2, episode_title='Druha'),
+            self._make_series_airing('4146', 50003, 'Teoria III.', -180, 25, episode_id=1, episode_title='Pilot'),
+            self._make_series_airing('4146', 50004, 'Teoria IV.', -120, 25, episode_id=5, season_number=4),
+            self._make_series_airing('4099', 50005, 'Bluey', -90, 7, episode_id=12, season_number=None, mscname='MSEPGC_Kids'),
+            self._make_series_airing('4099', 50006, 'Spot KENO', -80, 3, episode_id=52),
+            self._make_airing('4099', 50007, 'Just Film', -200, 90, year='2022'),
+            self._make_series_airing('4099', 50008, 'Bluey', -5, 25, episode_id=13),
+        ])}
+
+        with patch('xtream._offpeak_score', return_value=0):
+            cats = self.api('get_series_categories')
+            self.assertEqual(cats.status_code, 200)
+            self.assertEqual(
+                cats.json,
+                [
+                    {'category_id': '4099', 'category_name': 'Jednotka HD', 'parent_id': 0},
+                    {'category_id': '4146', 'category_name': 'Dvojka HD', 'parent_id': 0},
+                ],
+            )
+            all_series = self.api('get_series').json
+            self.assertEqual([s['name'] for s in all_series], ['Bluey', 'Teoria'])
+            self.assertEqual([s['name'] for s in self.api('get_series', category_id='4146').json], ['Teoria'])
+
+            teoria = next(s for s in all_series if s['name'] == 'Teoria')
+            self.assertTrue(0 < teoria['series_id'] <= 0x7FFFFFFF)
+            self.assertIsNone(teoria['rating'])
+            self.assertIsInstance(teoria['last_modified'], int)
+            self.assertIsInstance(teoria['episode_run_time'], int)
+
+            info = self.api('get_series_info', series_id=teoria['series_id']).json
+            self.assertEqual([s['season_number'] for s in info['seasons']], [3, 4])
+            self.assertEqual([s['episode_count'] for s in info['seasons']], [2, 1])
+            self.assertIsNone(info['seasons'][0]['air_date'])
+            s3_eps = info['episodes']['3']
+            self.assertEqual([e['episode_num'] for e in s3_eps], [1, 2])
+            self.assertEqual(s3_eps[0]['title'], 'Pilot')
+            self.assertEqual(s3_eps[0]['container_extension'], 'm3u8')
+            self.assertIsNone(s3_eps[0]['info']['rating'])
+            self.assertEqual(info['episodes']['4'][0]['title'], 'Teoria S04E05')
+
+            ep1_id = int(s3_eps[0]['id'])
+            ep_entry = self.service.vod_series_episode(ep1_id)
+            self.assertEqual(ep_entry['schedule_id'], '50003')
+
+            bluey = next(s for s in all_series if s['name'] == 'Bluey')
+            b_info = self.api('get_series_info', series_id=bluey['series_id']).json
+            self.assertEqual(list(b_info['episodes'].keys()), ['1'])
+            self.assertEqual([e['episode_num'] for e in b_info['episodes']['1']], [12])
+
+        self.assertEqual(self.api('get_series_info', series_id=999999).json, {})
+        with patch.dict(os.environ, MAGIO_XTREAM_ARCHIVE_SERIES='0'):
+            self.assertEqual(self.api('get_series_categories').json, [])
+            self.assertEqual(self.api('get_series').json, [])
+
+    def test_archive_series_includes_all_categories_with_episode_number(self):
+        ch = Channel()
+        ch.id, ch.name, ch.logo, ch.archive_days = '4099', '24 HD', 'https://image.test/1.png', 7
+        self.magio.channels.return_value = [ch]
+        today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        self.magio._epg_days = {today: (time.monotonic(), [
+            self._make_series_airing('4099', 70001, 'Cestomania III', -600, 30, episode_id=1, mscname='EPG_CATEGORIES_V2_ID.81'),
+            self._make_series_airing('4099', 70002, 'Cestomania IV', -540, 30, episode_id=2, mscname='EPG_CATEGORIES_V2_ID.81'),
+            self._make_series_airing('4099', 70003, 'Duel', -480, 25, episode_id=10, mscname='EPG_CATEGORIES_V2_ID.31'),
+            self._make_series_airing('4099', 70004, 'Aktualne 24', -420, 25, episode_id=1, mscname='EPG_CATEGORIES_V2_ID.20'),
+            self._make_series_airing('4099', 70005, 'Svetovy pohar', -360, 90, episode_id=2, mscname='EPG_CATEGORIES_V2_ID.40'),
+            self._make_series_airing('4099', 70006, 'Bohosluzba', -300, 90, episode_id=4, mscname='EPG_CATEGORIES_V2_ID.73'),
+            # Excluded: too short (< 5 min) or missing episodeId
+            self._make_series_airing('4099', 70101, 'KENO 10', -120, 3, episode_id=52, mscname='EPG_CATEGORIES_V2_ID.31'),
+            self._make_airing('4099', 70102, 'Film bez epizody', -200, 90, year='2022'),
+        ])}
+
+        with patch('xtream._offpeak_score', return_value=0):
+            all_series = self.api('get_series').json
+            names = {s['name'] for s in all_series}
+            self.assertEqual(names, {
+                'Cestomania',
+                'Duel',
+                'Aktualne 24',
+                'Svetovy pohar',
+                'Bohosluzba',
+            })
+            cesto = next(s for s in all_series if s['name'] == 'Cestomania')
+            info = self.api('get_series_info', series_id=cesto['series_id']).json
+            self.assertEqual([s['season_number'] for s in info['seasons']], [3, 4])
+            self.assertEqual([s['episode_count'] for s in info['seasons']], [1, 1])
+
+    def test_archive_movies_includes_kids_movies_documentaries_and_movie_franchises(self):
+        ch = Channel()
+        ch.id, ch.name, ch.logo, ch.archive_days = '4099', 'Jednotka HD', 'https://image.test/1.png', 7
+        self.magio.channels.return_value = [ch]
+        today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+
+        def make_movie_airing(schedule_id, title, start_offset_min, duration_min, mscname, year, series_id=None, episode_id=None):
+            a = self._make_airing('4099', schedule_id, title, start_offset_min, duration_min, mscname=mscname, year=year, episode_id=episode_id)
+            a['program']['programValue']['seriesId'] = series_id
+            return a
+
+        self.magio._epg_days = {today: (time.monotonic(), [
+            # Kids & animated movies without episodeId -> included
+            make_movie_airing(80001, 'Doba ladova 2', -900, 90, 'EPG_CATEGORIES_V2_ID.55', '2006'),
+            make_movie_airing(80002, 'Byl jednou jeden kral', -800, 105, 'EPG_CATEGORIES_V2_ID.50', '1954'),
+            # Movie franchise sharing seriesId with distinct titles AND distinct years -> included
+            make_movie_airing(80003, 'Rambo I.', -700, 100, 'EPG_CATEGORIES_V2_ID.1T', '1982', series_id='rambo'),
+            make_movie_airing(80004, 'Rambo II.', -600, 100, 'EPG_CATEGORIES_V2_ID.1T', '1985', series_id='rambo'),
+            make_movie_airing(80005, 'Rambo III.', -500, 90, 'EPG_CATEGORIES_V2_ID.1T', '1988', series_id='rambo'),
+            # Feature documentary & musical (>= 60 min, has year, no episodeId) -> included
+            make_movie_airing(80006, 'Karel', -400, 145, 'EPG_CATEGORIES_V2_ID.23', '2020'),
+            make_movie_airing(80007, 'Na skle malovane', -300, 105, 'EPG_CATEGORIES_V2_ID.65', '1980'),
+            # Excluded: short doc (< 60 min), doc without year, TV series with episodeId
+            make_movie_airing(80008, 'Kratky dokument', -200, 30, 'EPG_CATEGORIES_V2_ID.23', '2024'),
+            make_movie_airing(80009, 'Dokument bez roku', -180, 70, 'EPG_CATEGORIES_V2_ID.23', None),
+            make_movie_airing(80010, 'Bluey', -150, 10, 'EPG_CATEGORIES_V2_ID.55', '2022', series_id='bluey', episode_id='5'),
+            # Series sharing seriesId with distinct titles and SAME year -> still excluded
+            make_movie_airing(80011, 'Show cast 1', -120, 45, 'EPG_CATEGORIES_V2_ID.10', '2024', series_id='sameshow'),
+            make_movie_airing(80012, 'Show cast 2', -90, 45, 'EPG_CATEGORIES_V2_ID.10', '2024', series_id='sameshow'),
+        ])}
+
+        with patch('xtream._offpeak_score', return_value=0):
+            titles = {m['title'] for m in self.service.vod_movies()}
+        self.assertEqual(titles, {
+            'Doba ladova 2',
+            'Byl jednou jeden kral',
+            'Rambo I.',
+            'Rambo II.',
+            'Rambo III.',
+            'Karel',
+            'Na skle malovane',
+        })
+
+    def test_stray_episode_id_without_series_id_or_season_reclassified_safely(self):
+        ch = Channel()
+        ch.id, ch.name, ch.logo, ch.archive_days = '4044', 'Markiza HD', 'https://image.test/1.png', 7
+        self.magio.channels.return_value = [ch]
+        today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        self.magio._epg_days = {today: (time.monotonic(), [
+            # Movie with stray episodeId (no seriesId, no seasonNumber, has year, fiction cat)
+            self._make_series_airing(
+                '4044', 90001, 'Zelanie pre Jeziska', -300, 150,
+                episode_id=24, season_number=None, series_id=None,
+                mscname='EPG_CATEGORIES_V2_ID.14', year='2021',
+            ),
+            # Short spot / anthem with stray episodeId, no seriesId, no seasonNumber, no year
+            self._make_series_airing(
+                '4044', 90002, 'Hymna SR', -150, 10,
+                episode_id=14, season_number=None, series_id=None,
+                mscname='EPG_CATEGORIES_V2_ID.20', year=None,
+            ),
+            # Real series missing seriesId but WITH seasonNumber -> stays in series
+            self._make_series_airing(
+                '4044', 90003, 'Einsteinove zahady I', -120, 60,
+                episode_id=1, season_number='1', series_id=None,
+                mscname='EPG_CATEGORIES_V2_ID.11', year='2024',
+            ),
+        ])}
+
+        with patch('xtream._offpeak_score', return_value=0):
+            movie_titles = {m['title'] for m in self.service.vod_movies()}
+            series_names = {s['name'] for s in self.api('get_series').json}
+
+        self.assertIn('Zelanie pre Jeziska', movie_titles)
+        self.assertNotIn('Zelanie pre Jeziska', series_names)
+        self.assertNotIn('Hymna SR', movie_titles)
+        self.assertNotIn('Hymna SR', series_names)
+        self.assertIn('Einsteinove zahady', series_names)
+
+    def test_series_episode_routes_proxy_stitched_hls_and_dash_and_reject_invalid(self):
+        today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        self.magio._epg_days = {today: (time.monotonic(), [
+            self._make_series_airing('4099', 60000, 'Prev Show', -210, 30, episode_id=1),
+            self._make_series_airing('4099', 60001, 'Main Show', -180, 30, episode_id=2, season_number=2, episode_title='Ep Two'),
+            self._make_series_airing('4099', 60002, 'Next Show', -150, 30, episode_id=3),
+        ])}
+        self.magio.programme_stream_info = Mock(side_effect=lambda sid: f'info:{sid}')
+        series = next(s for s in self.api('get_series').json if s['name'] == 'Main Show')
+        ep_id = int(self.api('get_series_info', series_id=series['series_id']).json['episodes']['2'][0]['id'])
+
+        with patch('xtream.proxy_hls_stitched_master', return_value=Response('#EXTM3U\n', mimetype='application/vnd.apple.mpegurl')) as stitch_mock:
+            resp = self.client.get(f'/series/iptv/local-secret/{ep_id}.m3u8')
+            self.assertEqual(resp.status_code, 200)
+            stitch_mock.assert_called_once()
+            parts_spec, pub_url, session_key = stitch_mock.call_args.args
+            self.assertEqual(session_key, 'archive-vod:4099:60001')
+            self.assertEqual([role for role, _, _, _ in parts_spec], ['prev', 'main', 'next'])
+
+        opt = self.client.options(f'/series/iptv/local-secret/{ep_id}.m3u8')
+        self.assertEqual(opt.status_code, 204)
+        self.assertIn('Access-Control-Allow-Origin', opt.headers)
+
+        with patch('xtream.proxy_manifest', return_value=Response('<MPD/>', mimetype='application/dash+xml')) as mpd_mock:
+            resp = self.client.get(f'/series/iptv/local-secret/{ep_id}.mpd')
+            self.assertEqual(resp.status_code, 200)
+            mpd_mock.assert_called_once()
+
+        self.assertEqual(self.client.get('/series/iptv/local-secret/123456.m3u8').status_code, 404)
+        self.assertEqual(self.client.get(f'/series/iptv/local-secret/{ep_id}.mkv').status_code, 415)
+        self.assertEqual(self.client.get(f'/series/iptv/wrong/{ep_id}.m3u8').status_code, 401)
+
 class ArchiveApiTests(unittest.TestCase):
     def test_content_classification_uses_provider_category_and_preserves_episode_identity(self):
         for category, title, series_id, expected, season in [
