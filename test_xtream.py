@@ -774,6 +774,15 @@ class XtreamTests(unittest.TestCase):
                 episode_id=14, season_number=None, series_id=None,
                 mscname='EPG_CATEGORIES_V2_ID.20', year=None,
             ),
+            # Shows of channels that never send seriesId -> not movies
+            self._make_series_airing(
+                '4044', 90004, 'Panorama - Panorama', -110, 30,
+                episode_id=1487, series_id=None, mscname='EPG_CATEGORIES_V2_ID.10', year='2026',
+            ),
+            self._make_series_airing(
+                '4044', 90005, 'Dom - odc. 16/25', -80, 70,
+                episode_id=16, series_id=None, mscname='EPG_CATEGORIES_V2_ID.12', year='1996',
+            ),
             # Real series missing seriesId but WITH seasonNumber -> stays in series
             self._make_series_airing(
                 '4044', 90003, 'Einsteinove zahady I', -120, 60,
@@ -786,11 +795,38 @@ class XtreamTests(unittest.TestCase):
             movie_titles = {m['title'] for m in self.service.vod_movies()}
             series_names = {s['name'] for s in self.api('get_series').json}
 
-        self.assertIn('Zelanie pre Jeziska', movie_titles)
+        self.assertEqual(movie_titles, {'Zelanie pre Jeziska'})
         self.assertNotIn('Zelanie pre Jeziska', series_names)
         self.assertNotIn('Hymna SR', movie_titles)
         self.assertNotIn('Hymna SR', series_names)
         self.assertIn('Einsteinove zahady', series_names)
+
+    def test_episodes_sharing_a_number_without_season_are_all_kept(self):
+        today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        airings = [
+            self._make_series_airing('4099', 91001, 'Gumball', -300, 15, episode_id=14, episode_title='Hmat'),
+            self._make_series_airing('4099', 91002, 'Gumball', -240, 15, episode_id=14, episode_title='Rutina'),
+            self._make_series_airing('4099', 91003, 'Gumball', -180, 15, episode_id=14, episode_title='Hmat'),
+            # With a season the number is reliable, so a differently spelled title is still a repeat.
+            self._make_series_airing('4099', 91004, 'Teoria', -120, 15, episode_id=3, season_number=2, episode_title='Pilot'),
+            self._make_series_airing('4099', 91005, 'Teoria', -60, 15, episode_id=3, season_number=2, episode_title='Pilotny diel'),
+        ]
+
+        def episodes(rows, name):
+            self.magio._epg_days = {today: (time.monotonic(), rows)}
+            self.service._series_cache['at'] = 0.0
+            series = next(s for s in self.api('get_series').json if s['name'] == name)
+            found = self.api('get_series_info', series_id=series['series_id']).json['episodes']
+            return {e['title']: (e['id'], e['episode_num']) for eps in found.values() for e in eps}
+
+        with patch('xtream._offpeak_score', return_value=0):
+            both = episodes(airings, 'Gumball')
+            self.assertEqual({t: n for t, (_, n) in both.items()}, {'Hmat': 14, 'Rutina': 14})
+            self.assertEqual(self.service.vod_series_episode(both['Hmat'][0])['schedule_id'], '91003')
+            self.assertEqual(self.service.vod_series_episode(both['Rutina'][0])['schedule_id'], '91002')
+            self.assertEqual(list(episodes(airings, 'Teoria')), ['Pilotny diel'])
+            # The ID stays the same when the other episode leaves the archive.
+            self.assertEqual(episodes(airings[1:2], 'Gumball')['Rutina'], both['Rutina'])
 
     def test_series_episode_routes_proxy_stitched_hls_and_dash_and_reject_invalid(self):
         today = self.now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)

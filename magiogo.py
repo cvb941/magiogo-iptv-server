@@ -1,6 +1,7 @@
 import datetime
 import os
 import random
+import re
 import time
 import requests
 import json
@@ -696,10 +697,14 @@ class MagioGo(IPTVClient):
                 and programme.year is not None
                 and (end_ms - start_ms) >= 3600 * 1000
             )
+            # Some channels (TVP) never send seriesId, so their shows look the same as a movie with a
+            # stray episodeId. Those are titled "Show - episode" and mostly shorter than a movie.
             is_stray_episode_movie = (
                 pv.get('seriesId') is None
                 and pv.get('seasonNumber') is None
                 and programme.year is not None
+                and (end_ms - start_ms) >= 3600 * 1000
+                and not re.search(r'\s-(\s|$)', pi.get('title') or '')
                 and (
                     mscname == 'MSEPGC_MV'
                     or (mscname.startswith('EPG_CATEGORIES_V2_ID.1')

@@ -314,16 +314,18 @@ class Xtream:
                 continue
             season_num = p.seasonNo if (p.seasonNo is not None and p.seasonNo >= 0) else 1
             episode_num = int(p.episodeNo)
-            dedup_key = (series_name.lower(), season_num, episode_num)
+            # Without a season, episodes of different seasons share numbers; only the title tells them apart.
+            ep_name = (p.metadata.get('episode_title') or '').strip().lower() if p.seasonNo is None else ''
+            dedup_key = (series_name.lower(), season_num, episode_num, ep_name)
             end_ts = p.end_time.replace(tzinfo=dt.UTC).timestamp()
             rank = (_offpeak_score(p.start_time), end_ts)
             prev = best_by_ep.get(dedup_key)
             if prev is None or rank > prev[0]:
-                best_by_ep[dedup_key] = (rank, p, channel, series_name, season_num, episode_num)
+                best_by_ep[dedup_key] = (rank, p, channel, series_name, season_num, episode_num, ep_name)
 
         grouped = {}
-        for _, p, channel, series_name, season_num, episode_num in best_by_ep.values():
-            grouped.setdefault(series_name.lower(), []).append((p, channel, series_name, season_num, episode_num))
+        for _, *row in best_by_ep.values():
+            grouped.setdefault(row[2].lower(), []).append(row)
 
         series_list = []
         by_id = {}
@@ -337,22 +339,23 @@ class Xtream:
             reverse=True,
         )
         for s_key, ep_rows in ordered_groups:
-            ep_rows.sort(key=lambda item: (item[3], item[4]))
+            ep_rows.sort(key=lambda item: item[3:])
             # Pick metadata (cover, description, channel) from the newest airing of this series.
-            newest_p, newest_ch, series_name, _, _ = max(ep_rows, key=lambda item: item[0].end_time)
+            newest_p, newest_ch, series_name, *_ = max(ep_rows, key=lambda item: item[0].end_time)
             series_id = _stable_int_id(f'series:{s_key}', used_series_ids)
             last_mod = int(newest_p.end_time.replace(tzinfo=dt.UTC).timestamp())
-            run_times = [max(0, int((p.end_time - p.start_time).total_seconds() // 60)) for p, _, _, _, _ in ep_rows]
+            run_times = [max(0, int((p.end_time - p.start_time).total_seconds() // 60)) for p, *_ in ep_rows]
             avg_runtime = round(sum(run_times) / len(run_times)) if run_times else None
             if avg_runtime == 0:
                 avg_runtime = None
 
             seasons_map = {}
-            for p, channel, s_name, season_num, episode_num in ep_rows:
+            for p, channel, s_name, season_num, episode_num, ep_name in ep_rows:
                 start_ts = p.start_time.replace(tzinfo=dt.UTC).timestamp()
                 end_ts = p.end_time.replace(tzinfo=dt.UTC).timestamp()
                 dur_secs = max(0, int(end_ts - start_ts))
-                ep_id = _stable_int_id(f'ep:{s_key}:S{season_num}:E{episode_num}', used_ep_ids)
+                ep_id = _stable_int_id(
+                    f'ep:{s_key}:S{season_num}:E{episode_num}' + (f':{ep_name}' if ep_name else ''), used_ep_ids)
                 ep_title = (p.metadata.get('episode_title') or '').strip()
                 title = ep_title or f'{s_name} S{season_num:02d}E{episode_num:02d}'
                 ep_entry = {
