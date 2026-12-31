@@ -1763,6 +1763,8 @@ class HlsImprovementsTests(unittest.TestCase):
 
             init_resp = client.get(f'/hls/{sid}/subtitles/0/init.mp4')
             self.assertEqual(init_resp.status_code, 200)
+            # An unread stream keeps its request context, which then breaks whichever test it is collected in.
+            self.assertEqual(init_resp.data, b'ftyp-sub-init')
 
             seg = client.get(f'/hls/{sid}/subtitles/0/17000000000000000.m4s')
             self.assertEqual(seg.status_code, 200)
