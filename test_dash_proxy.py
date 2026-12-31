@@ -1886,3 +1886,26 @@ class HlsImprovementsTests(unittest.TestCase):
 
         self.assertEqual(info_count, 1)
         self.assertEqual(fetch_count, 1)
+
+    def test_slice_hls_tracks_keeps_av_aligned_when_audio_segment_overshoots_cutoff(self):
+        import dash_proxy as dp
+
+        v_segs = [(4.0, f'v/{i}.m4s', (1000 + i * 4) * 90000) for i in range(10)]
+        a_segs = [(4.0, f'a/{i}.m4s', int((1000 + i * 4 + 0.02) * 48000)) for i in range(10)]
+        a_segs_head = [(4.0, f'a/{i}.m4s', int((1000 + i * 4 - 0.02) * 48000)) for i in range(10)]
+
+        tail_tracks = {
+            'video': [{'timescale': 90000, 'segments': v_segs}],
+            'audio': [{'timescale': 48000, 'segments': a_segs}],
+        }
+        sliced_tail = dp._slice_hls_tracks(tail_tracks, 'tail', 12)
+        self.assertEqual(len(sliced_tail['video'][0]['segments']), 3)
+        self.assertEqual(len(sliced_tail['audio'][0]['segments']), 3)
+
+        head_tracks = {
+            'video': [{'timescale': 90000, 'segments': v_segs}],
+            'audio': [{'timescale': 48000, 'segments': a_segs_head}],
+        }
+        sliced_head = dp._slice_hls_tracks(head_tracks, 'head', 12)
+        self.assertEqual(len(sliced_head['video'][0]['segments']), 3)
+        self.assertEqual(len(sliced_head['audio'][0]['segments']), 3)
